@@ -104,6 +104,11 @@ bool TypeVocabulary::targetConfigured(const SourceTypeEntry *entry, obs_data_t *
 	return true;
 }
 
+bool TypeVocabulary::isAlphaSwitch(const std::string &wireType, const std::string &key)
+{
+	return key == "linear_alpha" && (wireType == "image" || wireType == "media");
+}
+
 const FilterTypeEntry *TypeVocabulary::filterByWireName(const std::string &wireName)
 {
 	for (const auto &e : filterTypes()) {
@@ -145,8 +150,10 @@ nlohmann::json TypeVocabulary::settingsWireToEngine(const std::string &wireType,
 	nlohmann::json out = nlohmann::json::object();
 	if (!settings.is_object())
 		return out;
-	for (auto it = settings.begin(); it != settings.end(); ++it)
-		out[keyWireToEngine(wireType, it.key())] = it.value();
+	for (auto it = settings.begin(); it != settings.end(); ++it) {
+		if (!isAlphaSwitch(wireType, it.key()))
+			out[keyWireToEngine(wireType, it.key())] = it.value();
+	}
 	return out;
 }
 
@@ -155,8 +162,10 @@ nlohmann::json TypeVocabulary::settingsEngineToWire(const std::string &wireType,
 	nlohmann::json out = nlohmann::json::object();
 	if (!settings.is_object())
 		return out;
-	for (auto it = settings.begin(); it != settings.end(); ++it)
-		out[keyEngineToWire(wireType, it.key())] = it.value();
+	for (auto it = settings.begin(); it != settings.end(); ++it) {
+		if (!isAlphaSwitch(wireType, it.key()))
+			out[keyEngineToWire(wireType, it.key())] = it.value();
+	}
 	return out;
 }
 
@@ -190,7 +199,7 @@ void describeInto(obs_properties_t *props, const std::string &wireType, nlohmann
 
 		const char *name = obs_property_name(p);
 		const char *label = obs_property_description(p);
-		if (!name || !*name)
+		if (!name || !*name || TypeVocabulary::isAlphaSwitch(wireType, name))
 			continue;
 
 		nlohmann::json d = {

@@ -6,6 +6,7 @@
 // proven M1 logic moved verbatim from main.cpp (R4); createColorSource is new in M2.1.
 
 #include "SourceFactory.hpp"
+#include "WindowAlphaFilter.hpp"
 #include "control/TypeVocabulary.hpp"
 
 #include <cstdio>
@@ -323,6 +324,10 @@ SourceConfigResult create_from_config_data(obs_data_t *doc, const char *origin)
 		// the flag is a dshow_input setting and must NOT touch other source types.
 		if (id == "dshow_input")
 			obs_data_set_bool(settings, "deactivate_when_not_showing", true);
+		// See TypeVocabulary::isAlphaSwitch: a picture's or video's colors meet its alpha as light, so
+		// the sender can hand over the file's own colors, with or without filters.
+		if (id == "image_source" || id == "ffmpeg_source")
+			obs_data_set_bool(settings, "linear_alpha", true);
 
 		// PRIVATE source: duplicate display names are legal (sender-name uniqueness is the
 		// allocator's job, not source naming's).
@@ -332,6 +337,7 @@ SourceConfigResult create_from_config_data(obs_data_t *doc, const char *origin)
 
 		if (!src)
 			return fail("obs_source_create_private failed for '" + id + "' ('" + name + "')", arr);
+		addWindowAlphaFilter(src); // before any filter a client or a profile adds
 
 		if (id == "monitor_capture" && targetSet)
 			upgrade_primary_monitor_id(src);

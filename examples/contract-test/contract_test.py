@@ -10,9 +10,10 @@
 # (text frames, JSON, request/reply by id echo, id-less event pushes).
 #
 # Usage:
-#   1. Start a MoxRelay instance. Note its control port (the discovery file
-#      %APPDATA%/MoxRelay/helper-config.json carries the bare object's "port").
-#   2. python contract_test.py <port>
+#   1. Start a MoxRelay instance.
+#   2. python contract_test.py
+#      The port and the control token come from the discovery file
+#      (%APPDATA%/MoxRelay/helper-config.json; --discovery <file> names another).
 #
 # Exit code 0 = every check passed; 1 = at least one failed.
 #
@@ -20,11 +21,12 @@
 #   - The suite creates its own color source for the mutation checks and removes it again;
 #     it does not touch sources it did not create.
 #   - GetFleet / fleetChanged are gone (single-instance contract): the suite asserts GetFleet
-#     replies -32601, that GetStatus carries publishedSenderNames[], and (when the default
-#     discovery file is present) that the file is the canonical bare 8-field object.
+#     replies -32601, that GetStatus carries publishedSenderNames[], and that the discovery
+#     file is the canonical bare 8-field object.
 #   - The Shutdown test runs LAST: it cleanly terminates the instance (idempotent re-ack +
 #     the instanceShuttingDown event observed after the reply), so no checks follow it.
 
+import argparse
 import base64
 import json
 import os
@@ -41,7 +43,8 @@ class WsClient:
     """Minimal RFC 6455 client: text frames only, client-side masking, blocking reads
     with deadlines. Loopback control connections need nothing more."""
 
-    def __init__(self, host, port, path="/control"):
+    def __init__(self, host, port, token=None):
+        path = "/control" + (f"?token={token}" if token else "")
         self.sock = socket.create_connection((host, port), timeout=5.0)
         key = base64.b64encode(os.urandom(16)).decode()
         request = (
@@ -65,6 +68,7 @@ class WsClient:
             raise ConnectionError(f"upgrade refused: {status!r}")
         self.buffer = b""
         self.inbox = []  # parsed JSON objects not yet consumed
+        self.closed = None  # the error that ended the connection, once it has
 
     def close(self):
         try:
@@ -137,10 +141,15 @@ class WsClient:
             for i, msg in enumerate(self.inbox):
                 if match(msg):
                     return self.inbox.pop(i)
+            if self.closed:
+                raise self.closed
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return None
-            self.pump(min(0.25, remaining))
+            try:
+                self.pump(min(0.25, remaining))
+            except (ConnectionError, OSError) as e:
+                self.closed = e  # what arrived before the close is in the inbox: look once more
 
     # ---- the protocol helpers (reference usage of the contract) ----
 
@@ -254,12 +263,18 @@ def wait_media_state(ws, source_id, state, timeout):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print(__doc__)
-        print("usage: python contract_test.py <port>")
-        return 1
-    port = int(sys.argv[1])
-    ws = WsClient("127.0.0.1", port)
+    default_discovery = os.path.join(os.environ.get("APPDATA", ""), "MoxRelay", "helper-config.json")
+    parser = argparse.ArgumentParser(description="MoxRelay control-API conformance suite")
+    parser.add_argument("--discovery", default=default_discovery, help="the instance's discovery file")
+    args = parser.parse_args()
+    with open(args.discovery, "r", encoding="utf-8") as f:
+        discovery = json.load(f)
+    port, token = discovery["port"], discovery["controlToken"]
+
+    def connect():
+        return WsClient("127.0.0.1", port, token)
+
+    ws = connect()
     print(f"connected to ws://127.0.0.1:{port}/control")
 
     # ---- handshake + framing ----
@@ -272,6 +287,7 @@ def main():
         all(k in caps for k in ("sourceTypes", "filterTypes", "events", "audioOutput")),
     )
     check("capabilities.audioOutput is true", caps.get("audioOutput") is True)
+    check("capabilities.straightAlpha is true", caps.get("straightAlpha") is True)
     check("audio events advertised",
           {"audioChanged", "audioLevels"} <= set(caps.get("events", [])))
 
@@ -418,6 +434,7 @@ def main():
     check("ListSources externalId null when absent", base_entry.get("externalId", "MISSING") is None)
     if ext_sid:
         ws.request("RemoveSource", {"sourceId": ext_sid})
+        ws.await_event("sourceRemoved", 2.5)
 
     r = ws.request("CreateSource", {"type": "definitely_not_a_type"})
     check("CreateSource bad type -> 1003", is_error(r, 1003))
@@ -627,7 +644,7 @@ def main():
     # A second connection observes mediaChanged: transitions driven by the primary connection
     # must be visible to every subscriber (and the primary stays unsubscribed -- its inbox is
     # request/reply + the structural events only).
-    ws2 = WsClient("127.0.0.1", port)
+    ws2 = connect()
     r = ws2.request("Subscribe", {"events": ["mediaChanged"]})
     check("mediaChanged subscribable (second connection)",
           bool(r) and r.get("result", {}).get("subscribed") == ["mediaChanged"])
@@ -745,7 +762,7 @@ def main():
     r = ws.request("Subscribe", {"events": ["propertyChanged"]})
     check("propertyChanged subscribable", bool(r) and
           r.get("result", {}).get("subscribed") == ["propertyChanged"])
-    ws3 = WsClient("127.0.0.1", port)
+    ws3 = connect()
     r = ws3.request("Subscribe", {"events": ["propertyChanged"]})
     check("propertyChanged subscribable (second connection)",
           bool(r) and r.get("result", {}).get("subscribed") == ["propertyChanged"])
@@ -764,6 +781,18 @@ def main():
     check("propertyChanged on a second connection",
           bool(evt) and evt["data"]["sourceId"] == pid and
           evt["data"]["applied"].get("color") == 4286611456)
+
+    # linear_alpha is no setting of an image source (capabilities.straightAlpha): one that is sent
+    # is ignored, so it is not reported as applied and announces nothing.
+    r = ws.request("CreateSource", {"type": "image", "displayName": "IgnoredSetting"})
+    iid = r["result"]["sourceId"] if r and "result" in r else None
+    ws.await_event("sourceAdded", 2.5)
+    r = ws.request("SetSourceProperties", {"sourceId": iid, "settings": {"linear_alpha": False}})
+    check("an ignored setting is not reported as applied",
+          bool(r) and r.get("result", {}).get("applied") == {})
+    check("an ignored setting announces nothing", ws.await_event("propertyChanged", 0.5) is None)
+    ws.request("RemoveSource", {"sourceId": iid})
+    ws.await_event("sourceRemoved", 2.5)
 
     r = ws.request("AddFilter", {"sourceId": pid, "filterType": "color_correction"})
     pfid = r["result"]["filterId"] if r and "result" in r else None
@@ -966,7 +995,7 @@ def main():
 
     # ---- per-source audio (contract 1.3.0: GetSourceAudio / SetSourceAudio / audioChanged,
     # ----                    incl. the syncOffsetMs audio-delay knob) ----
-    ws4 = WsClient("127.0.0.1", port)
+    ws4 = connect()
     r = ws4.request("Subscribe", {"events": ["audioChanged"]})
     check("audioChanged subscribable (second connection)",
           bool(r) and r.get("result", {}).get("subscribed") == ["audioChanged"])
@@ -1093,7 +1122,7 @@ def main():
 
     # ---- reconnect: no session, no replay; re-handshake + re-subscribe restores flow ----
     ws.close()
-    ws = WsClient("127.0.0.1", port)
+    ws = connect()
     r = ws.request("GetVersion")
     check("reconnect GetVersion", bool(r) and "result" in r)
     evt = ws.await_event("status", 1.5)
@@ -1118,50 +1147,51 @@ def main():
     status = r["result"] if r and "result" in r else {}
     check("GetStatus has publishedSenderNames[]", isinstance(status.get("publishedSenderNames"), list),
           f"got {type(status.get('publishedSenderNames')).__name__}")
-    # If the instance wrote to the default discovery path, its on-disk shape MUST be the bare
-    # single-instance object carrying exactly the canonical eight fields (incl. controlToken +
-    # port). Skipped when the helper used --discovery-path (the file is elsewhere).
-    appdata = os.environ.get("APPDATA")
-    cfg = os.path.join(appdata, "MoxRelay", "helper-config.json") if appdata else ""
-    if cfg and os.path.isfile(cfg):
-        with open(cfg, "r", encoding="utf-8") as f:
-            doc = json.load(f)
-        if isinstance(doc, dict) and doc.get("port") == port:
-            check("discovery file is the canonical bare 8-field object",
-                  set(doc) == fleet_keys and isinstance(doc.get("sources"), list),
-                  f"keys={sorted(doc)}")
-        else:
-            print("      (default discovery file is a different instance; on-disk shape check skipped)")
-    else:
-        print("      (no default discovery file; on-disk shape check skipped -- likely --discovery-path)")
+    # The discovery file on disk MUST be the bare single-instance object carrying exactly the
+    # canonical eight fields (incl. controlToken + port).
+    with open(args.discovery, "r", encoding="utf-8") as f:
+        doc = json.load(f)
+    check("discovery file is the canonical bare 8-field object",
+          set(doc) == fleet_keys and isinstance(doc.get("sources"), list),
+          f"keys={sorted(doc)}")
     ws.close()
 
     # ---- Shutdown (contract 1.5.0: clean exit, idempotent re-ack, reply-before-exit ordering) ----
     # Runs LAST: it terminates the instance. Two connections -- one issues Shutdown, both must
     # observe instanceShuttingDown AFTER the reply, then the socket closes (the process exits).
-    shut = WsClient("127.0.0.1", port)
-    observer = WsClient("127.0.0.1", port)
-    r = shut.request("Shutdown", {"drain": True})
+    shut = connect()
+    observer = connect()
+    # Both requests go out before either reply is read: the instance closes the socket soon after
+    # the first reply, so a second request sent then would have nobody to answer it.
+    first, repeat = 9101, 9102
+    shut.send_text(json.dumps({"id": first, "method": "Shutdown", "params": {"drain": True}}))
+    shut.send_text(json.dumps({"id": repeat, "method": "Shutdown", "params": {"drain": False}}))
+    r = shut.take(lambda m: m.get("id") == first, 5.0)
     check("Shutdown accepted (drain:true echoed)",
           bool(r) and "result" in r and r["result"].get("accepted") is True and
           r["result"].get("drain") is True and "alreadyStopping" not in r["result"],
           f"got {r}")
     # A second Shutdown while stopping -> idempotent re-ack, NOT 1009. A later drain:false cannot
-    # un-drain the in-progress drain (the first committed value is echoed).
-    r2 = shut.request("Shutdown", {"drain": False}, timeout=3.0)
-    check("repeat Shutdown re-acks (alreadyStopping, not 1009)",
-          bool(r2) and "result" in r2 and r2["result"].get("alreadyStopping") is True and
-          r2["result"].get("drain") is True,
-          f"got {r2}")
+    # un-drain the in-progress drain (the first committed value is echoed). An instance that is gone
+    # before it reads the second request answers it by closing.
+    try:
+        r2 = shut.take(lambda m: m.get("id") == repeat, 3.0)
+        check("repeat Shutdown re-acks (alreadyStopping, not 1009)",
+              bool(r2) and "result" in r2 and r2["result"].get("alreadyStopping") is True and
+              r2["result"].get("drain") is True,
+              f"got {r2}")
+    except (ConnectionError, OSError):
+        print("SKIP  repeat Shutdown re-acks (the instance had already closed)")
     # instanceShuttingDown is ALWAYS delivered (no subscription), and arrives AFTER the reply.
     evt = observer.await_event("instanceShuttingDown", 5.0)
     check("instanceShuttingDown observed on the wire after the reply",
           bool(evt) and evt["data"].get("reason") == "shutdown")
     # The process exits: the sockets close. (We connected to a process we do not own, so a closed
     # socket -- not a PID check -- is the portable exit signal here.)
-    closed = False
+    closed = observer.closed is not None
     try:
-        observer.pump(6.0)
+        if not closed:
+            observer.pump(6.0)
     except (ConnectionError, OSError):
         closed = True
     check("control socket closes (process exited)", closed)

@@ -71,6 +71,12 @@ public:
 	// reactivation hook, so the "what counts as a target" rule lives in exactly one place.
 	static bool targetConfigured(const SourceTypeEntry *entry, obs_data_t *settings);
 
+	// The engine's "linear_alpha" switch of its image and media sources: whether the file's colors
+	// are multiplied by alpha as light or as their sRGB bytes. Bytes cannot be told apart from light
+	// once a filter has drawn them, so every source is created with it on (SourceFactory), and it is
+	// no wire setting: neither described nor reported, and ignored when a client sends it.
+	static bool isAlphaSwitch(const std::string &wireType, const std::string &key);
+
 	// Filter-type lookups.
 	static const FilterTypeEntry *filterByWireName(const std::string &wireName);
 	static const FilterTypeEntry *filterByEngineId(const std::string &engineId);

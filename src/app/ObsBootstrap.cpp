@@ -14,6 +14,8 @@
 
 #include "ObsBootstrap.hpp"
 
+#include "obs/WindowAlphaFilter.hpp"
+
 #include <obs.h>
 #include <util/base.h>
 #include <util/bmem.h>
@@ -343,6 +345,7 @@ BootstrapResult ObsBootstrap::startup(const BootstrapOptions &options)
 	struct obs_module_failure_info mfi = {};
 	obs_load_all_modules2(&mfi);
 	obs_post_load_modules();
+	registerWindowAlphaFilter(); // the helper's own; no module holds it
 
 	// --- Gate A: default.effect resolves via the absolute data path. ---
 	char *eff = obs_find_data_file("default.effect");

@@ -52,12 +52,14 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QIcon>
+#include <QImage>
 #include <QMenu>
 #include <QProcess>
 #include <QSettings>
 #include <QString>
 #include <QStringList>
 #include <QSystemTrayIcon>
+#include <QTemporaryDir>
 #include <QTimer>
 #include <QtGlobal>
 
@@ -443,6 +445,9 @@ static bool run_gate_d(int holdSeconds)
 //   fp16     -- format 10; half-float RGB within epsilon of linear(188/255) ~= 0.5029.
 //   ALL THREE -- alpha EXACTLY 0x80: the sRGB encode/decode must never touch the A channel
 //               (the transparency contract gate; fp16 alpha asserted after byte rounding).
+// The same pixels are asserted again with a crop filter on each source (srgb87 within one level):
+// colors stay beside alpha whatever drew them. A see-through window's colors, multiplied by alpha
+// as sRGB values, are asserted through the window capture's own first filter (gate_d2_window_alpha).
 // ---------------------------------------------------------------------------------------------
 static const char *kGateD2ConfigJson = R"json({
   "port": 7341,
@@ -568,6 +573,75 @@ ReceivedPixels receive_sender_pixels(const std::string &name, int timeoutMs)
 
 } // namespace
 
+// A see-through window, without a window: OBS's image source, told to multiply a file's colors by
+// alpha as sRGB values, hands over the bytes a window capture does. Behind the filter every window
+// capture gets, one orange must read the same at every alpha, alone and through filters after it.
+static bool gate_d2_window_alpha()
+{
+	using moxrelay::SpoutSenderEngine;
+
+	constexpr int kBar = 16;
+	const int alphas[] = {255, 200, 128, 64, 12};
+	const int want[3] = {200, 120, 60};
+	QTemporaryDir dir;
+	QImage image(kBar * int(std::size(alphas)), kBar, QImage::Format_ARGB32);
+	for (int y = 0; y < image.height(); ++y)
+		for (int x = 0; x < image.width(); ++x)
+			image.setPixel(x, y, qRgba(want[0], want[1], want[2], alphas[x / kBar]));
+	const std::string file = dir.filePath(QStringLiteral("window.png")).toStdString();
+	if (!dir.isValid() || !image.save(QString::fromStdString(file)))
+		return false;
+
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_string(settings, "file", file.c_str());
+	obs_data_set_bool(settings, "linear_alpha", false);
+	obs_source_t *source = obs_source_create_private("image_source", "WindowAlpha", settings);
+	obs_data_release(settings);
+	obs_source_t *straight = obs_source_create_private("moxrelay_window_alpha", "alpha", nullptr);
+	bool ok = source && straight;
+	SpoutSenderEngine engine;
+	if (ok) {
+		obs_source_filter_add(source, straight);
+		ok = engine.start() && engine.attach(source, moxrelay::SpoutNaming::localMachineName(), 7341,
+						     "WindowAlpha") >= 0;
+	}
+	for (const char *filterId : {"", "crop_filter", "color_filter_v2"}) {
+		if (!ok)
+			break;
+		if (*filterId) {
+			obs_source_t *filter = obs_source_create_private(filterId, filterId, nullptr);
+			obs_source_filter_add(source, filter);
+			obs_source_release(filter);
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(700));
+		const auto infos = engine.slotInfos();
+		const ReceivedPixels px = receive_sender_pixels(infos.empty() ? "" : infos[0].actualName, 5000);
+		if (!px.ok || int(px.width) != image.width()) {
+			std::printf("  gate-d2: window alpha receive FAIL (%s)\n", px.error.c_str());
+			ok = false;
+			break;
+		}
+		for (size_t i = 0; i < std::size(alphas); ++i) {
+			const uint8_t *texel = px.bytes.data() + size_t(px.rowPitch) * (kBar / 2) +
+					       (i * kBar + kBar / 2) * 4; // BGRA
+			// Eight bits of a multiplied color say no more than this about the color itself.
+			const int tol = 2 + 255 / alphas[i];
+			const bool barOk = texel[3] == alphas[i] && std::abs(texel[2] - want[0]) <= tol &&
+					   std::abs(texel[1] - want[1]) <= tol && std::abs(texel[0] - want[2]) <= tol;
+			std::printf("  gate-d2: window alpha %d after '%s' rgba=(%d,%d,%d,%d) tol=%d %s\n", alphas[i],
+				    filterId, texel[2], texel[1], texel[0], texel[3], tol, barOk ? "ok" : "FAIL");
+			ok = ok && barOk;
+		}
+	}
+	engine.stop();
+	if (straight)
+		obs_source_release(straight);
+	if (source)
+		obs_source_release(source);
+	std::fflush(stdout);
+	return ok;
+}
+
 static bool run_gate_d2()
 {
 	using moxrelay::SenderFormat;
@@ -632,50 +706,69 @@ static bool run_gate_d2()
 		}
 
 		bool allOk = true;
-		for (size_t i = 0; i < 3; ++i) {
-			const char *fmtName = SpoutSenderEngine::formatName(expectedFmt[i]);
-			const ReceivedPixels px = receive_sender_pixels(infos[i].actualName, 5000);
-			if (!px.ok) {
-				std::printf("  gate-d2: %s receive FAIL (%s)\n", fmtName, px.error.c_str());
-				allOk = false;
-				continue;
+		for (const bool filtered : {false, true}) {
+			if (filtered) {
+				// A filter hands its source's colors on multiplied by alpha; the sender must not.
+				for (const moxrelay::CreatedSource &cs : cfg.sources) {
+					obs_data_t *settings = obs_data_create();
+					obs_data_set_int(settings, "left", 2);
+					obs_source_t *crop = obs_source_create_private("crop_filter", "crop", settings);
+					obs_data_release(settings);
+					if (!crop) {
+						allOk = false;
+						continue;
+					}
+					obs_source_filter_add(cs.source, crop);
+					obs_source_release(crop);
+				}
+				std::this_thread::sleep_for(std::chrono::milliseconds(500));
 			}
-			const DWORD wantFormat = (expectedFmt[i] == SenderFormat::Fp16) ? 10u : 87u;
-			const bool formatOk = (px.format == wantFormat);
-			bool rgbOk = false;
-			bool alphaOk = false;
-			if (expectedFmt[i] == SenderFormat::Fp16) {
-				const uint8_t *row = px.bytes.data() + size_t(px.rowPitch) * (px.height / 2);
-				const uint16_t *texel =
-					reinterpret_cast<const uint16_t *>(row + size_t(px.width / 2) * 8);
-				const float r = half_to_float(texel[0]);
-				const float g = half_to_float(texel[1]);
-				const float b = half_to_float(texel[2]);
-				const float a = half_to_float(texel[3]);
-				rgbOk = std::abs(r - kLinearOf188) < 0.01 && std::abs(g - kLinearOf188) < 0.01 &&
-					std::abs(b - kLinearOf188) < 0.01;
-				// Alpha is linear data: 128/255 exactly, byte-exact after rounding.
-				alphaOk = (int)std::lround(a * 255.0f) == 128;
-				std::printf("  gate-d2: %s fmt=%lu rgb=(%.4f,%.4f,%.4f) a=%.4f\n", fmtName,
-					    (unsigned long)px.format, r, g, b, a);
-			} else {
-				const uint8_t *row = px.bytes.data() + size_t(px.rowPitch) * (px.height / 2);
-				const uint8_t *texel = row + size_t(px.width / 2) * 4; // BGRA
-				const int want = (expectedFmt[i] == SenderFormat::Srgb87)
-							 ? 188
-							 : (int)std::lround(kLinearOf188 * 255.0);
-				const int tol = (expectedFmt[i] == SenderFormat::Srgb87) ? 0 : 2;
-				rgbOk = std::abs(texel[0] - want) <= tol && std::abs(texel[1] - want) <= tol &&
-					std::abs(texel[2] - want) <= tol;
-				alphaOk = (texel[3] == 0x80);
-				std::printf("  gate-d2: %s fmt=%lu bgra=(%d,%d,%d,%d) want rgb~%d a=128\n",
-					    fmtName, (unsigned long)px.format, texel[0], texel[1], texel[2],
-					    texel[3], want);
-			}
-			if (!(formatOk && rgbOk && alphaOk)) {
-				std::printf("  gate-d2: %s FAIL (format=%d rgb=%d alpha=%d)\n", fmtName,
-					    formatOk ? 1 : 0, rgbOk ? 1 : 0, alphaOk ? 1 : 0);
-				allOk = false;
+			for (size_t i = 0; i < 3; ++i) {
+				const char *fmtName = SpoutSenderEngine::formatName(expectedFmt[i]);
+				const ReceivedPixels px = receive_sender_pixels(infos[i].actualName, 5000);
+				if (!px.ok) {
+					std::printf("  gate-d2: %s receive FAIL (%s)\n", fmtName, px.error.c_str());
+					allOk = false;
+					continue;
+				}
+				const DWORD wantFormat = (expectedFmt[i] == SenderFormat::Fp16) ? 10u : 87u;
+				const bool formatOk = (px.format == wantFormat);
+				bool rgbOk = false;
+				bool alphaOk = false;
+				if (expectedFmt[i] == SenderFormat::Fp16) {
+					const uint8_t *row = px.bytes.data() + size_t(px.rowPitch) * (px.height / 2);
+					const uint16_t *texel =
+						reinterpret_cast<const uint16_t *>(row + size_t(px.width / 2) * 8);
+					const float r = half_to_float(texel[0]);
+					const float g = half_to_float(texel[1]);
+					const float b = half_to_float(texel[2]);
+					const float a = half_to_float(texel[3]);
+					rgbOk = std::abs(r - kLinearOf188) < 0.01 && std::abs(g - kLinearOf188) < 0.01 &&
+						std::abs(b - kLinearOf188) < 0.01;
+					// Alpha is linear data: 128/255 exactly, byte-exact after rounding.
+					alphaOk = (int)std::lround(a * 255.0f) == 128;
+					std::printf("  gate-d2: %s%s fmt=%lu rgb=(%.4f,%.4f,%.4f) a=%.4f\n", fmtName,
+						    filtered ? " filtered" : "", (unsigned long)px.format, r, g, b, a);
+				} else {
+					const uint8_t *row = px.bytes.data() + size_t(px.rowPitch) * (px.height / 2);
+					const uint8_t *texel = row + size_t(px.width / 2) * 4; // BGRA
+					const int want = (expectedFmt[i] == SenderFormat::Srgb87)
+								 ? 188
+								 : (int)std::lround(kLinearOf188 * 255.0);
+					const int tol = (expectedFmt[i] != SenderFormat::Srgb87) ? 2 : filtered ? 1 : 0;
+					rgbOk = std::abs(texel[0] - want) <= tol && std::abs(texel[1] - want) <= tol &&
+						std::abs(texel[2] - want) <= tol;
+					alphaOk = (texel[3] == 0x80);
+					std::printf("  gate-d2: %s%s fmt=%lu bgra=(%d,%d,%d,%d) want rgb~%d a=128\n",
+						    fmtName, filtered ? " filtered" : "", (unsigned long)px.format,
+						    texel[0], texel[1], texel[2], texel[3], want);
+				}
+				if (!(formatOk && rgbOk && alphaOk)) {
+					std::printf("  gate-d2: %s%s FAIL (format=%d rgb=%d alpha=%d)\n", fmtName,
+						    filtered ? " filtered" : "",
+						    formatOk ? 1 : 0, rgbOk ? 1 : 0, alphaOk ? 1 : 0);
+					allOk = false;
+				}
 			}
 		}
 		std::fflush(stdout);
@@ -693,6 +786,7 @@ static bool run_gate_d2()
 		obs_source_release(cs.source);
 	}
 
+	pass = gate_d2_window_alpha() && pass;
 	std::printf("GATE D2 (sender formats + alpha): %s\n", pass ? "PASS" : "FAIL");
 	std::fflush(stdout);
 	return pass;
@@ -3171,9 +3265,9 @@ static int run_selftest_reps(int argc, char **argv, const moxrelay::CliOptions &
 
 static int run_selftest(int argc, char **argv, const moxrelay::CliOptions &options)
 {
-	// WINDOWS-subsystem build: reattach the parent console (dev shell) so gate output stays visible;
-	// fall back to the file log sink when detached / on CI. FIRST, before any libobs boot.
-	moxrelay::installConsoleOrFileLogSink();
+	// Every line goes to the per-pid log file, and to the parent console when there is one. FIRST,
+	// before any libobs boot.
+	const moxrelay::SelftestLog log;
 
 	if (options.selftestReps > 1)
 		return run_selftest_reps(argc, argv, options);

@@ -6,7 +6,7 @@ x-apiVersion: 1 # control-protocol version (matches GetVersion.result.apiVersion
 
 info:
   title: MoxRelay Control API
-  version: 1.13.0
+  version: 1.14.0
   license:
     name: GPL-3.0
     url: https://www.gnu.org/licenses/gpl-3.0.html
@@ -785,6 +785,7 @@ components:
                 filterTypes: [color_correction, chroma_key, color_key, luma_key, crop, mask, lut, scale, scroll, sharpness, render_delay, video_delay, hdr_tonemap, gain, compressor, upward_compressor, expander, limiter, noise_gate, noise_suppress, eq_3band, invert_polarity]
                 events: [status, sourceAdded, sourceRemoved, filterAdded, filterRemoved, filterChanged, propertyChanged, mediaChanged, audioChanged, audioLevels, sourceIdleModeChanged, senderNameResolved, broadcastChanged, devicesChanged]
                 audioOutput: true
+                straightAlpha: true
         - name: error-unknown-method
           payload:
             id: 1
@@ -2688,7 +2689,7 @@ components:
         87 container carrying linear bytes -- for receivers that perform no
         sRGB decode; sRGB-decoding receivers will render it dark/wrong by
         design. fp16 = DXGI R16G16B16A16_FLOAT (10), linear half-float HDR.
-        All formats carry alpha. Receivers can also read the actual format
+        All formats carry straight alpha. Receivers can also read the actual format
         from the Spout sender itself.
       enum: [srgb87, linear87, fp16]
     MediaState:
@@ -2953,6 +2954,15 @@ components:
             Whether audio output routing is available in this build. While
             false, SetAudioOutputDevice replies 1007 NotImplemented; while
             true, it is live.
+        straightAlpha:
+          type: boolean
+          description: >-
+            Since 1.14.0. True: every Spout sender carries its colors beside
+            alpha (straight, not premultiplied), whatever the source type and
+            its filters, and image and media sources have no linear_alpha
+            setting (one that is sent is ignored, and not in applied). Absent on an earlier
+            helper, whose image and media sources and filtered sources hand
+            over colors multiplied by alpha.
     GetStatusResult:
       type: object
       required: [state, instanceId, port, version, fpsTier, spoutPrefix, audioOutputDevice, fps, avgFrameMs, totalFrames, laggedFrames, publishedSenderNames, sources]

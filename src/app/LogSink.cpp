@@ -133,11 +133,12 @@ void pruneOldLogs(const std::string &logDir)
 //     real fd). So stdout is bound via the explicit NUL-then-CreateFileW(share-read)-then-_dup2 dance
 //     below, which works WITH OR WITHOUT a console AND opens the log FILE_SHARE_READ so other processes
 //     can read/tail it while moxrelay runs.
-void redirectStreamsToFile()
+// Returns the log's path, empty when there is none.
+std::wstring redirectStreamsToFile()
 {
 	const std::string logDir = ensureLogDir();
 	if (logDir.empty())
-		return;
+		return {};
 
 	pruneOldLogs(logDir);
 
@@ -153,7 +154,7 @@ void redirectStreamsToFile()
 	// lock is introduced. On failure stdout may be unusable, but we just run on without file logging.
 	FILE *nulFp = nullptr;
 	if (freopen_s(&nulFp, "NUL", "w", stdout) != 0 || !nulFp)
-		return; // could not give stdout a real fd; run on without file logging
+		return {}; // could not give stdout a real fd; run on without file logging
 
 	// (b) Widen the UTF-8 log path (moduleConfigDir() emits UTF-8) for the wide CreateFile.
 	std::wstring wpath;
@@ -163,7 +164,7 @@ void redirectStreamsToFile()
 		MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
 	}
 	if (wpath.empty())
-		return; // path conversion failed; stdout harmlessly points at NUL
+		return {}; // path conversion failed; stdout harmlessly points at NUL
 
 	// (c) Open the real log SHARE-READ (and -WRITE/-DELETE so it can be tailed and rotated/renamed while
 	// open). CREATE_ALWAYS truncates, matching the old "w" freopen. This is the deterministic open that
@@ -172,12 +173,12 @@ void redirectStreamsToFile()
 		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_ALWAYS,
 		FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (h == INVALID_HANDLE_VALUE)
-		return; // could not create the log; stdout harmlessly points at NUL
+		return {}; // could not create the log; stdout harmlessly points at NUL
 
 	const int logFd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_TEXT);
 	if (logFd == -1) {
 		CloseHandle(h); // _open_osfhandle did not take ownership on failure
-		return;
+		return {};
 	}
 
 	// (d) Point stdout's now-valid fd at the share-read log. _dup2 duplicates logFd's OS handle onto
@@ -186,7 +187,7 @@ void redirectStreamsToFile()
 	// fprintf(stdout,...) -- the mox_log_handler channel -- lands in the file.
 	if (_dup2(logFd, _fileno(stdout)) != 0) {
 		_close(logFd); // closes logFd + h
-		return;        // stdout harmlessly points at NUL
+		return {};        // stdout harmlessly points at NUL
 	}
 	_close(logFd);
 
@@ -211,6 +212,7 @@ void redirectStreamsToFile()
 		const int errFd = _fileno(stderr);
 		_dup2(outFd, errFd >= 0 ? errFd : 2);
 	}
+	return wpath;
 }
 
 // Reopen stdout + stderr on the attached parent console so dev-shell output stays visible.
@@ -233,6 +235,58 @@ void installFileLogSink()
 	if (!fileLoggingEnabled())
 		return;
 	redirectStreamsToFile();
+}
+
+SelftestLog::SelftestLog()
+{
+	const std::wstring path = redirectStreamsToFile();
+	if (path.empty()) {
+		installConsoleOrFileLogSink(); // no file to be had: the console alone
+		return;
+	}
+	// The gates' stderr lines belong in the file too. The stream is bound the way stdout is: NUL
+	// first, which gives it a real fd, then that fd onto the log. freopen_s straight onto the log
+	// fails, since the file is open already, and leaves a stream that ends the process when written.
+	FILE *errFp = nullptr;
+	if (freopen_s(&errFp, "NUL", "w", stderr) == 0 && errFp) {
+		_dup2(_fileno(stdout), _fileno(stderr));
+		setvbuf(stderr, nullptr, _IONBF, 0);
+	}
+	std::printf("Selftest log: %ls\n", path.c_str());
+
+	if (envFileLoggingEnabled() || !AttachConsole(ATTACH_PARENT_PROCESS))
+		return;
+	mirror_ = std::thread([this, path] {
+		const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+		const HANDLE in = CreateFileW(path.c_str(), GENERIC_READ, share, nullptr, OPEN_EXISTING, 0, nullptr);
+		const HANDLE out = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+					       OPEN_EXISTING, 0, nullptr);
+		if (in != INVALID_HANDLE_VALUE && out != INVALID_HANDLE_VALUE) {
+			char buf[4096];
+			for (;;) {
+				const bool last = done_.load(); // read first: what is written before it is still shown
+				DWORD got = 0, put = 0;
+				while (ReadFile(in, buf, sizeof(buf), &got, nullptr) && got > 0)
+					WriteFile(out, buf, got, &put, nullptr);
+				if (last)
+					break;
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+		}
+		if (in != INVALID_HANDLE_VALUE)
+			CloseHandle(in);
+		if (out != INVALID_HANDLE_VALUE)
+			CloseHandle(out);
+	});
+}
+
+SelftestLog::~SelftestLog()
+{
+	if (!mirror_.joinable())
+		return;
+	std::fflush(stdout);
+	done_.store(true);
+	mirror_.join();
 }
 
 void installConsoleOrFileLogSink()

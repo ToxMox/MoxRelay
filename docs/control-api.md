@@ -214,7 +214,7 @@ full set with a one-line purpose each. An unknown method returns error
 
 | Verb | Purpose |
 |-|-|
-| `GetVersion` | Version, `apiVersion`, `instanceId`, `ownerId`, `fpsTier`, `port`, and `capabilities` (`sourceTypes`, `filterTypes`, subscribable `events`, `audioOutput`). |
+| `GetVersion` | Version, `apiVersion`, `instanceId`, `ownerId`, `fpsTier`, `port`, and `capabilities` (`sourceTypes`, `filterTypes`, subscribable `events`, `audioOutput`, `straightAlpha`). |
 | `GetStatus` | Full instance snapshot: instance state, every source's detail, and `publishedSenderNames[]`. |
 | `Shutdown` | Ask the instance to exit. `params.drain` (bool, default `true`): drain the pipeline then exit, vs. immediate clean exit. Idempotent: a repeat while already stopping re-acks the first committed `drain`. |
 

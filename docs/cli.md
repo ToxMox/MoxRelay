@@ -62,14 +62,15 @@ rejected once an `--owner-id` makes the instance managed.
 
 ## Self-test mode (`--selftest`)
 
-`--selftest` runs the headless self-test gates and exits 0/1/2. This is the dev/QA
-gate harness. Only the flags below (plus `--rundir` and `-h`/`--help`) are valid
+`--selftest` runs the headless self-test gates and exits 0/1/2. Every line is also
+written to `%LOCALAPPDATA%/MoxRelay/logs/moxrelay-<pid>.log`, which the first line
+names. This is the dev/QA gate harness. Only the flags below (plus `--rundir` and `-h`/`--help`) are valid
 alongside `--selftest`.
 
 | Flag | Value | Default | Description | Notes |
 |-|-|-|-|-|
 | `--selftest` | (none) | -- | Run the headless self-test gates and exit 0/1/2. | Mode flag. Mutually exclusive with `--perf`. |
-| `--gates <list>` | comma-separated list | full suite | Run only the named gates (valid: `a, b, c, d, d2, e, f, g, h, i, j`; `a` and `b` always run -- they assert the engine boot itself). | Unknown gate names are rejected. |
+| `--gates <list>` | comma-separated list | full suite | Run only the named gates (valid: `a, b, c, d, d2, e, f, g, h, i, j, k, l`; `a` and `b` always run -- they assert the engine boot itself). | Unknown gate names are rejected. |
 | `--reps <N>` | integer | 1 | Repeat the pass N times in sequential child processes, stopping at the first failing pass. | Integer >= 1. |
 | `--hold <N>` | integer | 0 (no hold) | Keep the gate senders open N seconds for an external receiver. | Integer >= 1. Requires gate `d` when `--gates` is given (gate d owns the hold window). |
 

@@ -3,23 +3,22 @@
 //
 // SpoutSenderEngine implementation. Per video frame, each slot composites its source through the
 // source's full filter chain and publishes a Direct3D 11 texture to a Spout2 DX sender, in the
-// slot's SenderFormat. The render expression follows the engine's color contract (see the header):
+// slot's SenderFormat. Two passes, the same for every source, filter chain and format:
 //
-//   8-bit formats (Srgb87 / Linear87) -- TWO passes, because correct compositing needs LINEAR-light
-//   blending (an sRGB-capable / float render target) but the publish buffer is GS_BGRA_UNORM
-//   (DXGI 87, plain UNORM, NO sRGB view) which physically cannot encode linear->sRGB on store:
-//     PASS 1: composite the source in linear light into an encode-capable intermediate
-//             (Srgb87 -> GS_BGRA, whose UNORM_SRGB RTV encodes linear->sRGB on store; Linear87 ->
-//             GS_RGBA16F linear half-float). gs_set_linear_srgb(true) is the MASTER switch the
-//             source render path reads (gs_get_linear_srgb()) to bind sRGB SRVs (decode on sample)
-//             and manage its own framebuffer-srgb; the target color space alone does not trigger it.
-//     PASS 2: launder the intermediate verbatim into the GS_BGRA_UNORM publish buffer with the
-//             default effect under a REPLACE blend. The output has no sRGB RTV, so the store is
-//             always raw: Srgb87 transfers its sRGB bytes byte-for-byte (raw SRV, no decode);
-//             Linear87 samples the linear floats and quantizes ONCE into 8-bit linear.
-//
-//   Fp16 -- ONE pass: GS_RGBA16F (DXGI 10) is inherently linear with no sRGB view, so the source
-//   composites straight into the publish buffer and stores linear half-floats.
+//   PASS 1 (composite): the source is drawn over transparent black in LINEAR light into a
+//           GS_RGBA16F intermediate, under the engine's own default blend. libobs sources and
+//           filters disagree about the alpha they emit (a text or color source writes its colors
+//           beside alpha and leaves the multiply to the blend; an image, a window capture and
+//           nearly every filter multiply first and set a ONE blend), and that blend is the one
+//           place they all meet: afterwards the colors are multiplied by alpha, in linear light,
+//           whoever drew them (obs/WindowAlphaFilter sees to it for a window).
+//           gs_set_linear_srgb(true) is the MASTER switch the source render path reads
+//           (gs_get_linear_srgb()) to bind sRGB SRVs (decode on sample); the target color space
+//           alone does not trigger it. Half floats keep the colors of nearly clear pixels,
+//           which 8 bits would round away before the divide.
+//   PASS 2 (straighten): the colors are divided by alpha and stored beside it in the publish
+//           buffer: sRGB-encoded by the shader for Srgb87 (GS_BGRA_UNORM, DXGI 87, has no sRGB view
+//           and cannot encode on store), linear for Linear87 and Fp16.
 //
 // DOUBLE BUFFER, LOW LATENCY: two publish texrenders (curr/prev). Each frame renders into curr,
 // publishes curr (the buffer JUST rendered -- zero added latency, no priming frame), then flips
@@ -34,14 +33,125 @@
 
 #include <graphics/graphics.h>
 #include <graphics/vec4.h>
+#include <util/base.h>
 
 #include "SpoutDX.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 
 namespace moxrelay {
+
+namespace {
+
+// PASS 2's shader. A solid pixel keeps its value. A clear pixel has no color of its own and takes
+// its neighbors', so a receiver that smooths the texture does not mix black into a soft edge.
+const char *const kStraightenEffect = R"effect(
+uniform float4x4 ViewProj;
+uniform texture2d image;
+
+struct VertInOut {
+	float4 pos : POSITION;
+};
+
+struct FragPos {
+	float4 pos : POSITION;
+};
+
+VertInOut VSDefault(VertInOut vert_in)
+{
+	VertInOut vert_out;
+	vert_out.pos = mul(float4(vert_in.pos.xyz, 1.0), ViewProj);
+	return vert_out;
+}
+
+float4 Straight(float2 pos)
+{
+	int2 at = int2(pos);
+	float4 rgba = image.Load(int3(at, 0));
+	if (rgba.a >= 1.0)
+		return rgba;
+	float alpha = rgba.a;
+	if (alpha <= 0.0) {
+		rgba = image.Load(int3(at + int2(-1, -1), 0)) + image.Load(int3(at + int2(0, -1), 0)) +
+		       image.Load(int3(at + int2(1, -1), 0)) + image.Load(int3(at + int2(-1, 0), 0)) +
+		       image.Load(int3(at + int2(1, 0), 0)) + image.Load(int3(at + int2(-1, 1), 0)) +
+		       image.Load(int3(at + int2(0, 1), 0)) + image.Load(int3(at + int2(1, 1), 0));
+	}
+	return float4((rgba.a > 0.0) ? (rgba.rgb / rgba.a) : float3(0.0, 0.0, 0.0), alpha);
+}
+
+float Encode(float u)
+{
+	u = saturate(u);
+	return (u <= 0.0031308) ? (12.92 * u) : ((1.055 * pow(u, 1.0 / 2.4)) - 0.055);
+}
+
+float4 PSLinear(FragPos frag_in) : TARGET
+{
+	return Straight(frag_in.pos.xy);
+}
+
+float4 PSSrgb(FragPos frag_in) : TARGET
+{
+	float4 rgba = Straight(frag_in.pos.xy);
+	return float4(Encode(rgba.r), Encode(rgba.g), Encode(rgba.b), rgba.a);
+}
+
+technique Linear
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSLinear(frag_in);
+	}
+}
+
+technique Srgb
+{
+	pass
+	{
+		vertex_shader = VSDefault(vert_in);
+		pixel_shader  = PSSrgb(frag_in);
+	}
+}
+)effect";
+
+// The render-delay filter keeps its target's frame as drawn and draws it later under whatever blend
+// is set, so over colors already multiplied by alpha the default blend would multiply them twice.
+// Returns whether that is what the source's chain ends in. Every other filter that draws sets its
+// own ONE blend.
+bool endsInDelayedMultipliedColors(obs_source_t *source)
+{
+	struct Chain {
+		bool multiplied;
+		bool delayLast;
+	};
+	const uint32_t flags = obs_source_get_output_flags(source);
+	const char *id = obs_source_get_unversioned_id(source);
+	const bool besideAlpha = (flags & OBS_SOURCE_ASYNC) || (id && (std::strcmp(id, "color_source") == 0 ||
+								       std::strcmp(id, "text_gdiplus") == 0));
+	Chain chain{!besideAlpha, false};
+	// Enumerated from the source outward.
+	obs_source_enum_filters(
+		source,
+		[](obs_source_t *, obs_source_t *filter, void *param) {
+			auto *c = static_cast<Chain *>(param);
+			const uint32_t f = obs_source_get_output_flags(filter);
+			if (!obs_source_enabled(filter) || !(f & OBS_SOURCE_VIDEO) || (f & OBS_SOURCE_ASYNC))
+				return; // draws nothing: off, audio, or a delay of the frames before drawing
+			const char *filterId = obs_source_get_unversioned_id(filter);
+			c->delayLast = filterId && std::strcmp(filterId, "gpu_delay") == 0;
+			if (!c->delayLast)
+				c->multiplied = true;
+		},
+		&chain);
+	return chain.delayLast && chain.multiplied;
+}
+
+} // namespace
 
 struct SpoutSenderEngine::Slot {
 	int id = 0;
@@ -56,8 +166,7 @@ struct SpoutSenderEngine::Slot {
 	spoutDX *sender = nullptr;
 	gs_texrender_t *curr = nullptr; // publish buffer: GS_BGRA_UNORM (87) or GS_RGBA16F (10, Fp16)
 	gs_texrender_t *prev = nullptr; // second publish buffer, same format (curr/prev flip per frame)
-	// PASS-1 linear-composite target, 8-bit formats only: GS_BGRA for Srgb87 (owns the UNORM_SRGB
-	// encode RTV), GS_RGBA16F for Linear87 (linear half-float); null for Fp16 (single pass).
+	// PASS-1 composite target: GS_RGBA16F, linear light, colors multiplied by alpha.
 	gs_texrender_t *intermediate = nullptr;
 	bool initialized = false;
 
@@ -170,6 +279,14 @@ void SpoutSenderEngine::stop()
 				allocator_.release(owned->resolvedName);
 		} // <- the records die here, AFTER the graphics thread is provably done with them
 	}
+
+	// 3. The shared effect: no callback and no slot is left to draw with it.
+	if (straighten_ && obs_initialized()) {
+		obs_enter_graphics();
+		gs_effect_destroy(straighten_);
+		obs_leave_graphics();
+	}
+	straighten_ = nullptr;
 }
 
 bool SpoutSenderEngine::isRunning()
@@ -503,15 +620,19 @@ bool SpoutSenderEngine::initSlotOnRenderThread(Slot *slot)
 	slot->curr = gs_texrender_create(outFormat, GS_ZS_NONE);
 	slot->prev = gs_texrender_create(outFormat, GS_ZS_NONE);
 
-	// PASS-1 linear-composite target, allocated only for the 8-bit formats (Fp16 composites
-	// straight into its own publish buffer -- GS_RGBA16F is inherently linear with no sRGB view):
-	//   Srgb87   -> GS_BGRA    (typeless resource owning the UNORM_SRGB encode RTV)
-	//   Linear87 -> GS_RGBA16F (full-precision linear half-float)
-	slot->intermediate = (slot->format == SenderFormat::Srgb87)
-				     ? gs_texrender_create(GS_BGRA, GS_ZS_NONE)
-			     : (slot->format == SenderFormat::Linear87)
-				     ? gs_texrender_create(GS_RGBA16F, GS_ZS_NONE)
-				     : nullptr;
+	// PASS-1 composite target (see the header of this file).
+	slot->intermediate = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+
+	if (!straighten_) {
+		char *error = nullptr;
+		straighten_ = gs_effect_create(kStraightenEffect, "moxrelay_straighten.effect", &error);
+		if (!straighten_)
+			blog(LOG_ERROR, "[SpoutSenderEngine] straighten effect failed: %s",
+			     error ? error : "(no message)");
+		bfree(error);
+		if (!straighten_)
+			return false;
+	}
 
 	slot->sender = new spoutDX;
 
@@ -558,7 +679,8 @@ void SpoutSenderEngine::renderSlot(Slot *slot, bool batched, bool collectStats, 
 
 	if (!slot->initialized) {
 		if (!initSlotOnRenderThread(slot)) {
-			std::fprintf(stderr, "[SpoutSenderEngine] slot %d init failed -- sender disabled\n", slot->id);
+			blog(LOG_ERROR, "[SpoutSenderEngine] '%s' has no sender: its setup failed",
+			     slot->requestedName.c_str());
 			std::lock_guard<std::mutex> lock(mutex_);
 			slot->initFailed = true;
 			return;
@@ -588,100 +710,55 @@ void SpoutSenderEngine::renderSlot(Slot *slot, bool batched, bool collectStats, 
 	// publish below would send a stale frame AND advance the buffer -- gate both on a fresh render.
 	bool publishBegan = false;
 
-	if (fmt == SenderFormat::Fp16) {
-		// SINGLE PASS: GS_RGBA16F (DXGI 10) is inherently linear with no sRGB view, so the
-		// source composites straight into the publish buffer and stores linear half-floats.
-		const auto passStart = clock::now();
-		gs_set_linear_srgb(true); // MASTER switch: sources decode on sample, store linear
-		gs_texrender_reset(slot->curr);
-		if (gs_texrender_begin_with_color_space(slot->curr, width, height, GS_CS_SRGB_16F)) {
-			gs_clear(GS_CLEAR_COLOR, &background, 0.0f, 0);
-			gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
+	// PASS 1: composite source -> intermediate in LINEAR light, over the transparent black.
+	const auto pass1Start = clock::now();
+	bool composited = false;
+	gs_set_linear_srgb(true); // MASTER switch the source render path reads
+	gs_texrender_reset(slot->intermediate);
+	const gs_color_space space = (fmt == SenderFormat::Srgb87) ? GS_CS_SRGB : GS_CS_SRGB_16F;
+	if (gs_texrender_begin_with_color_space(slot->intermediate, width, height, space)) {
+		gs_enable_framebuffer_srgb(false); // no-op on a float target; off states the linear intent
+		gs_clear(GS_CLEAR_COLOR, &background, 0.0f, 0);
+		gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
 
-			// REPLACE blend: store the source's emitted RGBA verbatim (straight,
-			// non-premultiplied alpha). The default SRCALPHA/INVSRCALPHA would premultiply
-			// against the cleared black background and darken semi-transparent pixels.
-			gs_blend_state_push();
+		gs_blend_state_push();
+		if (endsInDelayedMultipliedColors(slot->source))
 			gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-			obs_source_video_render(slot->source);
-			gs_blend_state_pop();
+		else
+			gs_blend_function_separate(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA, GS_BLEND_ONE,
+						   GS_BLEND_INVSRCALPHA);
+		obs_source_video_render(slot->source);
+		gs_blend_state_pop();
 
-			gs_texrender_end(slot->curr);
-			publishBegan = true;
-		}
-		if (collectStats)
-			sample.pass1Ms += msSince(passStart);
-	} else {
-		// TWO PASS (Srgb87 / Linear87). Correct compositing needs LINEAR-light blending, which
-		// needs an sRGB-capable / float render target; the GS_BGRA_UNORM publish buffer (DXGI 87,
-		// plain UNORM, no sRGB view) physically cannot encode linear->sRGB on store, so PASS 1
-		// composites into an encode-capable intermediate and PASS 2 launders it verbatim.
-
-		// PASS 1: composite source -> intermediate in LINEAR light.
-		const auto pass1Start = clock::now();
-		gs_set_linear_srgb(true); // MASTER switch the source render path reads
-		gs_texrender_reset(slot->intermediate);
-		const gs_color_space space1 = (fmt == SenderFormat::Srgb87) ? GS_CS_SRGB : GS_CS_SRGB_16F;
-		if (gs_texrender_begin_with_color_space(slot->intermediate, width, height, space1)) {
-			// Srgb87's GS_BGRA target encodes linear->sRGB through its UNORM_SRGB RTV, which
-			// requires framebuffer-srgb ON. Linear87's target is GS_RGBA16F (FLOAT), where the
-			// flag is a no-op; keep it OFF to make the linear intent explicit.
-			gs_enable_framebuffer_srgb(fmt == SenderFormat::Srgb87);
-
-			gs_clear(GS_CLEAR_COLOR, &background, 0.0f, 0);
-			gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
-
-			gs_blend_state_push();
-			gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO); // straight alpha
-			obs_source_video_render(slot->source);
-			gs_blend_state_pop();
-
-			gs_enable_framebuffer_srgb(false);
-			gs_texrender_end(slot->intermediate);
-		}
-		if (collectStats)
-			sample.pass1Ms += msSince(pass1Start);
-		// After PASS 1: Srgb87 intermediate holds composited 8-bit sRGB bytes; Linear87
-		// intermediate holds full-precision linear half-float.
-
-		// PASS 2: launder intermediate -> curr (GS_BGRA_UNORM, DXGI 87). The output has no sRGB
-		// RTV, so the store is ALWAYS verbatim -- whatever the shader emits is stored.
-		const auto pass2Start = clock::now();
-		gs_set_linear_srgb(false); // determinism; the SRV choice below is explicit/ungated anyway
-		gs_texrender_reset(slot->curr);
-		if (gs_texrender_begin_with_color_space(slot->curr, width, height, GS_CS_SRGB)) {
-			gs_enable_framebuffer_srgb(false); // physically inert on a UNORM-only target
-			gs_clear(GS_CLEAR_COLOR, &background, 0.0f, 0);
-			gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
-
-			// REPLACE blend so the blit copies RGBA bit-for-bit instead of premultiplying
-			// against the cleared background.
-			gs_blend_state_push();
-			gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);
-
-			gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-			gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
-			gs_texture_t *tex = gs_texrender_get_texture(slot->intermediate);
-			if (tex) {
-				// Bind the RAW (non-sRGB) SRV. Srgb87: the intermediate's sRGB-encoded bytes
-				// transfer byte-perfect into the 87 resource without decoding (the _srgb SRV
-				// would wrongly decode them to linear). Linear87: the FLOAT intermediate's raw
-				// and _srgb SRVs are equivalent; this samples the linear half-floats and the
-				// UNORM store performs a SINGLE quantize to linear 8-bit.
-				gs_effect_set_texture(image, tex);
-
-				while (gs_effect_loop(effect, "Draw"))
-					gs_draw_sprite(tex, 0, width, height);
-			}
-
-			gs_blend_state_pop();
-			gs_enable_framebuffer_srgb(false);
-			gs_texrender_end(slot->curr);
-			publishBegan = true;
-		}
-		if (collectStats)
-			sample.pass2Ms += msSince(pass2Start);
+		gs_enable_framebuffer_srgb(false);
+		gs_texrender_end(slot->intermediate);
+		composited = true;
 	}
+	if (collectStats)
+		sample.pass1Ms += msSince(pass1Start);
+
+	// PASS 2: straighten intermediate -> curr. Neither publish format has an sRGB view, so the store
+	// is always verbatim: whatever the shader emits is stored.
+	const auto pass2Start = clock::now();
+	gs_set_linear_srgb(false);
+	gs_texrender_reset(slot->curr);
+	gs_texture_t *tex = composited ? gs_texrender_get_texture(slot->intermediate) : nullptr;
+	if (tex && gs_texrender_begin_with_color_space(slot->curr, width, height, space)) {
+		gs_enable_framebuffer_srgb(false);
+		gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
+
+		gs_blend_state_push();
+		gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO); // every pixel is written
+		gs_effect_set_texture(gs_effect_get_param_by_name(straighten_, "image"), tex);
+		while (gs_effect_loop(straighten_, fmt == SenderFormat::Srgb87 ? "Srgb" : "Linear"))
+			gs_draw_sprite(tex, 0, width, height);
+		gs_blend_state_pop();
+
+		gs_texrender_end(slot->curr);
+		publishBegan = true;
+	}
+	if (collectStats)
+		sample.pass2Ms += msSince(pass2Start);
 
 	// Restore the host's ambient sRGB state.
 	gs_set_linear_srgb(prevLin);

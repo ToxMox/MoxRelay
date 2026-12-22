@@ -13,6 +13,9 @@
 
 #pragma once
 
+#include <atomic>
+#include <thread>
+
 namespace moxrelay {
 
 // Redirect stdout+stderr to %LOCALAPPDATA%/MoxRelay/logs/moxrelay-<pid>.log. Best-effort; never
@@ -26,5 +29,21 @@ void installFileLogSink();
 // console (detached / CI), fall back to installFileLogSink() so diagnostics still land in a file.
 // Never AllocConsole (that would re-create the window the subsystem flip removed).
 void installConsoleOrFileLogSink();
+
+// For --selftest: stdout+stderr ALWAYS go to the per-pid log file, so a failed gate can be read
+// after the run however it was launched, and a parent console is shown the same lines as they land.
+// The first line names the file. MOXRELAY_LOG_FILE keeps the parent console out of it. Keep the
+// object alive for the whole run; destroying it shows the console the last lines.
+class SelftestLog {
+public:
+	SelftestLog();
+	~SelftestLog();
+	SelftestLog(const SelftestLog &) = delete;
+	SelftestLog &operator=(const SelftestLog &) = delete;
+
+private:
+	std::atomic<bool> done_{false};
+	std::thread mirror_;
+};
 
 } // namespace moxrelay

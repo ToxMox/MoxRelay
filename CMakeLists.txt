@@ -243,6 +243,8 @@ add_executable(moxrelay
 	src/control/TypeVocabulary.hpp
 	src/obs/SourceFactory.cpp
 	src/obs/SourceFactory.hpp
+	src/obs/WindowAlphaFilter.cpp
+	src/obs/WindowAlphaFilter.hpp
 	src/perf/PerfHarness.cpp
 	src/perf/PerfHarness.hpp
 	src/spout/SenderNameAllocator.cpp

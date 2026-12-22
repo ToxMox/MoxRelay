@@ -153,6 +153,7 @@ struct AudioMixEngine::Tap {
 	// reads up to this position -- the splice is a smooth dip, never a step.
 	static constexpr uint64_t kNoJoint = ~0ull;
 	std::atomic<uint64_t> jointPos{kNoJoint};
+	uint64_t jointSeen = kNoJoint; // consumer only: the joint whose holdback is tapered already
 
 	// ---- consumer state (render thread only) ----
 	bool primed = false;    // ring reached the prime fill once; contributes to the mix
@@ -918,6 +919,22 @@ void AudioMixEngine::renderThread()
 			// producer-marked discontinuity (the producer fades the new side in).
 			uint64_t joint = tap->jointPos.load(std::memory_order_acquire);
 			if (joint != Tap::kNoJoint) {
+				// With less than the fade's length left in the ring, its first part
+				// is what the holdback still keeps unemitted: that is tapered too,
+				// once per joint (later chunks hold samples tapered below).
+				if (joint != tap->jointSeen) {
+					tap->jointSeen = joint;
+					const uint64_t held = tap->hold.size() / 2;
+					for (uint64_t i = 0; i < held; ++i) {
+						const uint64_t abs = headBefore + i; // + held
+						if (abs >= joint + held || abs + kFadeFrames < joint + held)
+							continue;
+						const float f = float(joint + held - abs) /
+								float(kFadeFrames + 1);
+						tap->hold[i * 2] *= f;
+						tap->hold[i * 2 + 1] *= f;
+					}
+				}
 				if (headBefore >= joint) {
 					// Already consumed (or trimmed past); CAS so a newer joint
 					// the producer just published is never lost.

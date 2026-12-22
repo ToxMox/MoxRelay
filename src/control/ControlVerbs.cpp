@@ -752,7 +752,10 @@ nlohmann::json ControlVerbs::handleGetVersion(const nlohmann::json &id, const nl
 			     // wired in every real construction (GUI, worker, selftest); only an
 			     // audio-less harness reports false, and SetAudioOutputDevice answers
 			     // 1007 there -- the flag and the verb can never disagree.
-			     {"audioOutput", audio_ != nullptr}}}});
+			     {"audioOutput", audio_ != nullptr},
+			     // Every sender carries its colors beside alpha (SpoutSenderEngine's color
+			     // contract), whatever the source type and its filters.
+			     {"straightAlpha", true}}}});
 }
 
 nlohmann::json ControlVerbs::handleGetStatus(const nlohmann::json &id, const nlohmann::json &)
@@ -1133,7 +1136,7 @@ nlohmann::json ControlVerbs::handleSetSourceProperties(const nlohmann::json &id,
 		liveAccepted = acceptedWireKeys(rec->source, rec->wireType);
 	const std::set<std::string> &accepted = useCachedKeys ? rec->cachedAcceptedKeys : liveAccepted;
 	for (auto it = settings.begin(); it != settings.end(); ++it) {
-		if (!accepted.count(it.key()))
+		if (!accepted.count(it.key()) && !TypeVocabulary::isAlphaSwitch(rec->wireType, it.key()))
 			return err(id, kErrInvalidPropertyValue, "Unknown settings key: " + it.key(),
 				   {{"category", "source"}, {"sourceId", sourceId}, {"property", it.key()}});
 	}
@@ -1208,8 +1211,11 @@ nlohmann::json ControlVerbs::emitPropertyChangedEcho(SourceRec &rec, const json 
 	// Echo the submitted keys with their STORED values after the update.
 	const json stored = engineSettingsToWire(rec.source, rec.wireType);
 	json applied = json::object();
-	for (auto it = settings.begin(); it != settings.end(); ++it)
-		applied[it.key()] = stored.contains(it.key()) ? stored[it.key()] : it.value();
+	for (auto it = settings.begin(); it != settings.end(); ++it) {
+		if (!TypeVocabulary::isAlphaSwitch(rec.wireType, it.key())) // ignored, so never applied
+			applied[it.key()] = stored.contains(it.key()) ? stored[it.key()] : it.value();
+	}
+	const bool anyApplied = !applied.empty();
 
 	// Enumeration #2 -- the echo `properties` (full descriptors AFTER the update so a camera's
 	// freshly-cascaded resolution/fps/format lists+selections are reflected; same shape
@@ -1241,7 +1247,8 @@ nlohmann::json ControlVerbs::emitPropertyChangedEcho(SourceRec &rec, const json 
 		     {"applied", std::move(applied)},
 		     {"settings", stored},
 		     {"properties", std::move(properties)}};
-	emitEvent("propertyChanged", echo);
+	if (anyApplied)
+		emitEvent("propertyChanged", echo);
 	return echo;
 }
 

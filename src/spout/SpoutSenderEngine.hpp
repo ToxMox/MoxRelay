@@ -8,21 +8,16 @@
 // full filter chain into a Direct3D 11 texture and publishes that texture to a Spout2 DX sender in
 // the slot's SenderFormat (fixed at attach).
 //
-// COLOR CONTRACT (derived from the libobs gs_color_format->DXGI mapping and sRGB/DXGI semantics):
+// COLOR CONTRACT:
 //   - Srgb87 (DEFAULT): publish DXGI B8G8R8A8_UNORM (87) carrying sRGB-ENCODED bytes with NO sRGB
-//     view, so receivers sampling raw bytes get correct color and never double-decode. Correct
-//     compositing needs LINEAR-light blending, which needs an sRGB-capable render target; the
-//     publish format (GS_BGRA_UNORM) has no UNORM_SRGB view and physically cannot encode, so the
-//     8-bit path is two passes: PASS 1 composites in linear into a GS_BGRA intermediate (its
-//     UNORM_SRGB RTV encodes linear->sRGB on store), PASS 2 launders the bytes verbatim into the
-//     GS_BGRA_UNORM publish buffer (no sRGB RTV -> the store is always raw).
-//   - Linear87: same 87 container but LINEAR 8-bit values. PASS 1 composites into a GS_RGBA16F
-//     (linear half-float) intermediate, PASS 2 quantizes ONCE into 8-bit UNORM (a receiver that
-//     assumes sRGB renders this dark -- the expected "linear 8-bit" semantics).
-//   - Fp16: publish DXGI R16G16B16A16_FLOAT (10) linear half-float -- inherently linear with no
-//     sRGB view, so the source composites straight into the publish buffer in a single pass.
-//   All formats carry alpha untouched (the sRGB encode/decode never touches the A channel) and use
-//   a REPLACE blend so semi-transparent pixels are not premultiplied against the cleared background.
+//     view, so receivers sampling raw bytes get correct color and never double-decode.
+//   - Linear87: same 87 container but LINEAR 8-bit values (a receiver that assumes sRGB renders this
+//     dark -- the expected "linear 8-bit" semantics).
+//   - Fp16: publish DXGI R16G16B16A16_FLOAT (10) linear half-float.
+//   ALPHA IS STRAIGHT in every format, for every source type and filter chain: a half see-through
+//   pixel carries its own full color beside alpha, as an image file does, and the sRGB encode never
+//   touches the A channel. libobs sources and filters do not agree on this, so the engine composites
+//   them multiplied and in linear light first, then divides (see the .cpp header).
 //
 // Why no filter type: obs_source_video_render(source) already dispatches through the source's full
 // filter chain and libobs ticks ALL sources regardless of view membership, so a registered filter
@@ -58,8 +53,8 @@ namespace moxrelay {
 // One frame's engine-side timing sample (M2.4 perf harness; collected only when perf stats are
 // enabled). Times are MILLISECONDS, summed across all slots rendered that frame.
 struct PerfFrameSample {
-	double pass1Ms = 0.0; // composite pass: source -> intermediate (or, for Fp16, straight to output)
-	double pass2Ms = 0.0; // 8-bit launder pass: intermediate -> UNORM publish buffer (0 for Fp16)
+	double pass1Ms = 0.0; // composite pass: source -> linear half-float intermediate
+	double pass2Ms = 0.0; // straighten pass: intermediate -> publish buffer
 	double sendMs = 0.0;  // SendTexture / SendTextureNoFlush calls
 	double flushMs = 0.0; // batched mode only: the single end-of-frame context Flush
 	uint32_t slotsSent = 0;
@@ -203,6 +198,7 @@ private:
 	bool running_ = false;
 	int nextSlotId_ = 1;
 	uint32_t lastRenderedFrame_ = 0; // multi-mix guard (callback fires once per video mix)
+	gs_effect_t *straighten_ = nullptr; // PASS 2's effect; made at the first slot init, freed by stop()
 
 	// Perf surface state. flushMode_ is written only while not running (setFlushMode contract)
 	// and read on the graphics thread; statsEnabled_ is an atomic toggle; the sample buffer has

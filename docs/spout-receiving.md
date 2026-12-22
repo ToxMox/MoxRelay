@@ -53,9 +53,22 @@ wrong:
 | `linear87` | The same 8-bit BGRA container, but linear bytes | Do **not** sRGB-decode. Treat the bytes as already-linear. An sRGB-decoding receiver will render this too dark by design. |
 | `fp16` | 16-bit float RGBA (DXGI `R16G16B16A16_FLOAT`, 10), linear half-float | Linear half-float; ideal for HDR / high-precision pipelines. No sRGB decode. |
 
-All three formats carry an alpha channel. A receiver can also read the actual DXGI
-format straight from the Spout sender itself and branch on it, rather than tracking
-which MoxRelay format was selected.
+A receiver can also read the actual DXGI format straight from the Spout sender itself
+and branch on it, rather than tracking which MoxRelay format was selected.
+
+### Alpha
+
+All three formats carry **straight** (non-premultiplied) alpha: a half see-through pixel
+holds its own full color with its alpha beside it, as a PNG file does. This is the same
+for every source type and any chain of filters, so a keyed camera's soft edges can be
+blended with the ordinary `source alpha, 1 - source alpha` blend. A fully clear pixel at
+an edge carries its neighbors' color, so smoothing the texture does not darken the edge.
+A receiver that expects premultiplied alpha should multiply in linear light, after the
+sRGB decode.
+
+A client of the control API can tell this from `capabilities.straightAlpha` in the
+`GetVersion` reply. A helper that does not report it hands over multiplied colors from
+image and media sources and from any source with a filter on it.
 
 ## Why a sender might not appear
 

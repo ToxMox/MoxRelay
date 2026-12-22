@@ -25,7 +25,7 @@ struct ParserBundle {
 				QStringLiteral("(--selftest) keep the gate senders open N seconds for an external receiver."),
 				QStringLiteral("N")};
 	QCommandLineOption gates{QStringLiteral("gates"),
-				 QStringLiteral("(--selftest) run only the named gates, comma-separated (valid: a, b, c, d, d2, e, f, g, h, i, j; a and b always run -- they assert the engine boot itself)."),
+				 QStringLiteral("(--selftest) run only the named gates, comma-separated (valid: a, b, c, d, d2, e, f, g, h, i, j, k, l; a and b always run -- they assert the engine boot itself)."),
 				 QStringLiteral("list")};
 	QCommandLineOption reps{QStringLiteral("reps"),
 				QStringLiteral("(--selftest) repeat the pass N times in sequential child processes, stopping at the first failing pass."),
@@ -302,7 +302,8 @@ CliOptions CliOptions::parse(const QStringList &args)
 				QStringLiteral("a"), QStringLiteral("b"),  QStringLiteral("c"),
 				QStringLiteral("d"), QStringLiteral("d2"), QStringLiteral("e"),
 				QStringLiteral("f"), QStringLiteral("g"),  QStringLiteral("h"),
-				QStringLiteral("i"), QStringLiteral("j")};
+				QStringLiteral("i"), QStringLiteral("j"),  QStringLiteral("k"),
+				QStringLiteral("l")};
 			const QStringList raw =
 				b.parser.value(b.gates).split(QLatin1Char(','), Qt::SkipEmptyParts);
 			for (const QString &entry : raw) {
@@ -311,7 +312,7 @@ CliOptions CliOptions::parse(const QStringList &args)
 					continue;
 				if (!kValidGates.contains(name)) {
 					out.error = QStringLiteral(
-							    "--gates: unknown gate '%1' (valid: a, b, c, d, d2, e, f, g, h, i, j)")
+							    "--gates: unknown gate '%1' (valid: a, b, c, d, d2, e, f, g, h, i, j, k, l)")
 							    .arg(entry.trimmed());
 					return out;
 				}
@@ -320,7 +321,7 @@ CliOptions CliOptions::parse(const QStringList &args)
 			}
 			if (out.selftestGates.isEmpty()) {
 				out.error = QStringLiteral(
-					"--gates expects a comma-separated list of gate names (a, b, c, d, d2, e, f, g, h, i, j)");
+					"--gates expects a comma-separated list of gate names (a, b, c, d, d2, e, f, g, h, i, j, k, l)");
 				return out;
 			}
 			if (b.parser.isSet(b.hold) && !out.selftestGates.contains(QStringLiteral("d"))) {

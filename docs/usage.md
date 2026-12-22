@@ -89,7 +89,7 @@ pixels correctly.
 | `linear87` | The same 8-bit BGRA container, but carrying linear bytes | performs no sRGB decode; an sRGB-decoding receiver will render this dark/wrong by design |
 | `fp16` | 16-bit float RGBA (DXGI 10), linear half-float | wants linear/HDR precision |
 
-All three carry alpha. If you change the format while the source is broadcasting, its
+All three carry straight alpha, whatever the source and its filters. If you change the format while the source is broadcasting, its
 sender is briefly torn down and re-created under the new format, so receivers see the
 name disappear and then resolve again. See `docs/spout-receiving.md` for the receiver
 side of this.

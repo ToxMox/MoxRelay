@@ -11,11 +11,15 @@ dependency-free implementation of the wire (Python standard library only).
 
 ## Run
 
-1. Start a MoxRelay instance and note its control port -- the discovery file
-   `%APPDATA%/MoxRelay/helper-config.json` carries the bare object's `port`.
+1. Start a MoxRelay instance.
 2. ```
-   python contract_test.py <port>
+   python contract_test.py
    ```
+   The port and the control token come from the discovery file
+   `%APPDATA%/MoxRelay/helper-config.json`. For an instance started with
+   `--discovery-path`, name its file: `python contract_test.py --discovery <file>`.
+
+The last checks shut the instance down.
 
 Exit code `0` means every check passed.
 
