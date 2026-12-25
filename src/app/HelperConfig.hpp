@@ -24,7 +24,7 @@
 namespace moxrelay {
 
 // The helper build/protocol version published in every instance entry.
-inline constexpr const char *kMoxRelayVersion = "0.22.0-m16";
+inline constexpr const char *kMoxRelayVersion = "0.23.0-m17";
 
 // This instance's discovery identity.
 //

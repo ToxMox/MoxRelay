@@ -25,12 +25,16 @@ namespace moxrelay {
 
 namespace {
 
+std::string folderOverride; // ProfileStore::useFolder; empty = %APPDATA%
+
 // The ROAMING %APPDATA% base (forward-slash normalized, NO trailing slash), or "" if it cannot be
 // resolved. Same idiom as HelperConfig::canonicalConfigPath (FOLDERID_RoamingAppData) -- profiles +
 // state are ROAMING for symmetry with the discovery file + MoxRelay.ini; the module cache (item 02)
 // is the SEPARATE %LOCALAPPDATA%/MoxRelay dir.
 std::string roamingAppDataDir()
 {
+	if (!folderOverride.empty())
+		return folderOverride;
 #ifdef _WIN32
 	PWSTR appData = nullptr;
 	std::string base;
@@ -120,6 +124,11 @@ std::string toLowerAscii(std::string s)
 }
 
 } // namespace
+
+void ProfileStore::useFolder(const std::string &dir)
+{
+	folderOverride = dir;
+}
 
 std::string ProfileStore::profilesDir()
 {

@@ -1068,7 +1068,19 @@ void ControlVerbs::refreshSourcePropsCache(SourceRec &rec)
 	// cached values are byte-identical to what a live enumeration would have produced.
 	json descriptors = json::array();
 	std::set<std::string> keys;
-	if (obs_properties_t *props = obs_source_properties(rec.source)) {
+	obs_properties_t *props = nullptr;
+	if (deviceSnapshotProvider_ && rec.wireType == "camera") {
+		// The self-test's made-up cameras: the real enumeration binds every camera and microphone
+		// of the PC, so the device list is built from the snapshot instead.
+		props = obs_properties_create();
+		obs_property_t *devices = obs_properties_add_list(props, "video_device_id", "Device",
+								  OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+		for (const auto &[devId, name] : deviceSnapshotProvider_())
+			obs_property_list_add_string(devices, name.c_str(), devId.c_str());
+	} else {
+		props = obs_source_properties(rec.source);
+	}
+	if (props) {
 		descriptors = TypeVocabulary::describeProperties(props, rec.wireType);
 		for (const auto &d : descriptors)
 			keys.insert(d.at("name").get<std::string>());

@@ -25,6 +25,10 @@ namespace moxrelay {
 
 class ProfileStore {
 public:
+	// Keeps profiles and state.json under `dir` in place of %APPDATA% for the rest of the process.
+	// The self-test points it at a temporary folder, so a run never touches the real ones.
+	static void useFolder(const std::string &dir);
+
 	// The profiles directory: %APPDATA%/MoxRelay/profiles (forward-slash normalized, NO trailing
 	// slash). Falls back to "MoxRelay/profiles" (relative) if %APPDATA% cannot be resolved. Does NOT
 	// create the directory (the atomic write creates it on first save).

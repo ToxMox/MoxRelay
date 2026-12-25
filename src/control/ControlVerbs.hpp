@@ -222,7 +222,8 @@ public:
 	void refreshDeviceSnapshotAndHeal();
 
 	// Inject the device-snapshot provider. The self-test replaces it to drive the diff/heal paths with
-	// NO hardware; left unset in production, snapshots come from the real type-only enumeration.
+	// NO hardware, and a camera's descriptors then come from it too (set it before creating one);
+	// left unset in production, snapshots come from the real type-only enumeration.
 	void setDeviceSnapshotProvider(std::function<DeviceSnapshot()> provider);
 
 private:

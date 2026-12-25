@@ -12,6 +12,7 @@
 
 #include "AudioDeviceNotify.hpp"
 #include "AudioRing.hpp"
+#include "LatenessCushion.hpp"
 #include "ServoTrimLogic.hpp"
 
 #include <windows.h> // WIN32_LEAN_AND_MEAN + NOMINMAX are target-wide compile definitions
@@ -122,6 +123,12 @@ struct AudioMixEngine::Tap {
 	std::atomic<int64_t> lastJumpMs{-1000000}; // steady-clock ms of the last ts jump (attribution)
 	std::atomic<int64_t> lastPushMs{0};        // steady-clock ms of the last push (attribution)
 	size_t lastPushFrames = 0; // previous push's chunk size (late-delivery detection; push thread only)
+	// A media source pushes from its own player thread, which sleeps until each chunk is due at
+	// ordinary priority. Device capture threads run in the multimedia class already.
+	bool pushesOrdinary = false; // set before the callback is registered
+	PushLateness lateness;
+	std::atomic<bool> latenessReset{false}; // a transport verb moves the schedule: measure afresh
+	std::atomic<float> lateMs{0.0f};        // the worst late push the render thread has not seen yet
 
 	// ---- meter accumulators (render thread writes at the emission site; drained by stats()) ----
 	std::atomic<float> meterPeak{0.0f};
@@ -138,6 +145,52 @@ struct AudioMixEngine::Tap {
 	std::atomic<int> delayTargetMs{0};
 	int delayAppliedMs = 0; // render thread only
 	size_t delayFrames = 0; // render thread only (delayAppliedMs at the line rate)
+
+	// ---- late-push reserve (render thread only) ----
+	// A second reserve beside the sync offset, exempt from regulation the same way: extra fill held
+	// while this source's pushes come late, spliced in and out so that neither is a gap.
+	LateReserve reserve;
+	std::ptrdiff_t reserveFrames = 0; // what is held now (below zero: the base cushion is short)
+	StandingOffset standing;
+	double winRawMs = 0.0;         // the window trough before the reserve's floor
+	int spliceWait = 0;            // chunks until the next splice may run
+	int splicePassed = 0;          // chunks a due splice let pass for want of a good match
+	BridgeSpell bridge;
+	bool leaving = false;          // the source ref is on its way out (guarded by the engine mutex)
+	bool spliceFits(const SpliceFit &fit, int patience)
+	{
+		if (fit.match < kSpliceGoodMatch && splicePassed < patience) {
+			splicePassed++;
+			return false;
+		}
+		splicePassed = 0;
+		return true;
+	}
+	std::vector<float> past;       // the last kSplicePastFrames read, ending where `hold` ends
+	std::ptrdiff_t reserveTargetFrames() const
+	{
+		// A sync offset already covers late pushes up to its own length.
+		return std::ptrdiff_t(std::max(0.0, reserve.targetMs - double(delayAppliedMs)) *
+				      double(kLineRate) / 1000.0);
+	}
+	// Plays the last `len` frames again: the end of `hold` fades into their start.
+	void playAgain(size_t len)
+	{
+		const float *pastEnd = past.data() + past.size();
+		const std::vector<float> again(pastEnd - len * 2, pastEnd);
+		spliceInto(hold.data() + hold.size() - kSpliceFadeFrames * 2,
+			   pastEnd - (kSpliceFadeFrames + len) * 2);
+		hold.insert(hold.end(), again.begin(), again.end());
+		remember(again.data(), len);
+		reserveFrames += std::ptrdiff_t(len);
+		spliceWait = kSpliceGrowEveryChunks;
+	}
+	void remember(const float *interleaved, size_t frames)
+	{
+		past.insert(past.end(), interleaved, interleaved + frames * 2);
+		if (past.size() > kSplicePastFrames * 2)
+			past.erase(past.begin(), past.end() - kSplicePastFrames * 2);
+	}
 
 	std::atomic<uint64_t> drops{0}; // producer chunks dropped ring-full (cumulative)
 	// Burst envelope inputs (the adaptive cushion + shed-floor source): the producer records
@@ -183,8 +236,8 @@ struct AudioMixEngine::Tap {
 	// stays reachable at every burst-envelope state, reserve or none.
 	size_t primeTarget() const
 	{
-		return primeTargetFrames(burstNowFrames(), ring.capacityFrames() - delayFrames) +
-		       delayFrames;
+		const size_t held = delayFrames + size_t(std::max<std::ptrdiff_t>(0, reserveFrames));
+		return primeTargetFrames(burstNowFrames(), ring.capacityFrames() - held) + held;
 	}
 
 	// ---- detach drain (a detach mid-stream is fade-wrapped, never a hard cut) ----
@@ -219,6 +272,16 @@ void AudioMixEngine::audioCaptureThunk(void *param, obs_source_t *source, const 
 		return;
 	const size_t frames = audio->frames;
 
+	// With the CPU busy, Windows wakes an ordinary thread tens of milliseconds late, longer than
+	// the ring's cushion lasts, and the sound breaks up. The player thread sleeps nearly all the
+	// time, so it gets the priority a sound thread needs. Once per thread: a restarted clip
+	// pushes from a new one.
+	thread_local bool raised = false;
+	if (tap->pushesOrdinary && !raised) {
+		raised = true;
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+	}
+
 	// Volume/mute target for this chunk; an actual change starts a ~10 ms linear ramp from the
 	// CURRENTLY APPLIED value (a mid-ramp change re-anchors, so there is never a step).
 	const float target = muted ? 0.0f : obs_source_get_volume(source);
@@ -242,6 +305,7 @@ void AudioMixEngine::audioCaptureThunk(void *param, obs_source_t *source, const 
 		if (diff > kTsJumpNs) {
 			tap->fadeInLeft = kFadeFrames;
 			tap->jointPos.store(tap->ring.tailPos(), std::memory_order_release);
+			tap->lateness.reset();
 			using namespace std::chrono;
 			tap->lastJumpMs.store(
 				duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count(),
@@ -268,6 +332,11 @@ void AudioMixEngine::audioCaptureThunk(void *param, obs_source_t *source, const 
 		tap->lastPushMs.store(nowMs, std::memory_order_relaxed);
 		tap->lastPushFrames = frames;
 	}
+	if (tap->latenessReset.exchange(false, std::memory_order_relaxed))
+		tap->lateness.reset();
+	if (const double late = tap->lateness.push(nowSec() * 1000.0, double(frames) * 1000.0 / kLineRate);
+	    late > 0.0)
+		atomicMaxFloat(tap->lateMs, float(late));
 
 	// Gain + envelopes applied per frame into a thread-local interleaved scratch buffer.
 	// (Per-source meters accumulate at the consumer's emission site, not here: a sync-offset
@@ -451,6 +520,8 @@ void AudioMixEngine::attachSource(obs_source_t *source, const std::string &sourc
 	auto tap = std::make_shared<Tap>();
 	tap->source = ref;
 	tap->sourceId = sourceId;
+	const char *kind = obs_source_get_unversioned_id(ref);
+	tap->pushesOrdinary = kind && std::strcmp(kind, "ffmpeg_source") == 0;
 	// Attach IS a transport edge (playback starts on activation): the cold-open decode
 	// catch-up disturbs delivery pacing exactly like a seek, so the turbulence window
 	// opens at creation rather than leaving the stamp at its never-stamped sentinel.
@@ -488,9 +559,21 @@ void AudioMixEngine::noteSourceTransport(obs_source_t *source)
 	for (const auto &tap : taps_) {
 		if (tap->source == source && !tap->detached.load()) {
 			tap->lastJumpMs.store(nowMs, std::memory_order_relaxed);
+			tap->latenessReset.store(true, std::memory_order_relaxed);
 			return;
 		}
 	}
+}
+
+// Render thread. A clip that ended or was paused stops pushing too: that is no late push. A source
+// that is no clip has no such state, and a push missing from it counts as late.
+bool AudioMixEngine::stillPlaying(const Tap &tap)
+{
+	std::lock_guard<std::mutex> lock(mutex_);
+	if (tap.leaving)
+		return false;
+	const enum obs_media_state state = obs_source_media_get_state(tap.source);
+	return state == OBS_MEDIA_STATE_PLAYING || state == OBS_MEDIA_STATE_NONE;
 }
 
 void AudioMixEngine::setSourceSyncOffset(obs_source_t *source, int offsetMs)
@@ -517,6 +600,7 @@ void AudioMixEngine::detachSource(obs_source_t *source)
 		for (const auto &tap : taps_) {
 			if (tap->source == source && !tap->detached.load()) {
 				victim = tap;
+				victim->leaving = true;
 				break;
 			}
 		}
@@ -545,6 +629,8 @@ AudioEngineStats AudioMixEngine::stats()
 	// previous window's trough; a caller's double-snapshot equality check then pins the pair.
 	out.servoWindows = servoWindows_.load(std::memory_order_acquire);
 	out.fillMinMs = fillMinMs_.load();
+	out.reserveMs = reserveMs_.load();
+	out.bridges = bridges_.load();
 	out.deviceFillAvgMs = devFillAvgMs_.load();
 	out.deviceFillMaxMs = devFillMaxMs_.load();
 	out.deviceStarves = deviceStarves_.load();
@@ -761,7 +847,7 @@ void AudioMixEngine::renderThread()
 	// Mixing state.
 	std::vector<std::shared_ptr<Tap>> snapshot;
 	std::vector<float> accL(kChunkFrames), accR(kChunkFrames);
-	std::vector<float> pull(kChunkFrames * 2);
+	std::vector<float> pull((kChunkFrames + kSpliceMaxFrames) * 2);
 	std::vector<float> stage; // swr output staging (device-format interleaved)
 	std::vector<float> fifo;  // mixed device-format samples awaiting delivery
 	size_t fifoHead = 0;      // floats consumed from fifo
@@ -866,11 +952,20 @@ void AudioMixEngine::renderThread()
 				tap->delayAppliedMs = delayTarget;
 				tap->delayFrames = targetFrames;
 			}
+			if (const float late = tap->lateMs.exchange(0.0f, std::memory_order_relaxed); late > 0.0f)
+				tap->reserve.late(late, nowSec());
 			size_t fill = tap->ring.fillFrames();
 			if (!tap->primed) {
-				const size_t prime = tap->primeTarget();
+				// The reserve never delays the return of the sound: what has already
+				// arrived of it is kept here, the rest is spliced in while it plays.
+				tap->reserveFrames = 0;
+				size_t prime = tap->primeTarget();
 				if (fill < prime)
 					continue; // still buffering its latency cushion
+				tap->reserveFrames =
+					std::min(std::ptrdiff_t(fill - prime), tap->reserveTargetFrames());
+				prime += size_t(tap->reserveFrames);
+				tap->standing = StandingOffset();
 				// (Re)prime: shed any overshoot beyond the cushion. The tap is
 				// contributing silence here, so the trim is inaudible by
 				// construction -- without it a decode catch-up burst (seek, loop
@@ -900,24 +995,92 @@ void AudioMixEngine::renderThread()
 				// Silence-prefill the holdback so emission stays slot-aligned from
 				// the first chunk (the reserve becomes real audio as reads flow).
 				tap->hold.assign(kFadeFrames * 2, 0.0f);
+				tap->past.assign(kSplicePastFrames * 2, 0.0f);
+				tap->spliceWait = kSpliceGrowEveryChunks;
 			}
 			const double fillMs = double(fill) * 1000.0 / kLineRate;
 			fillSum += fillMs;
 			fillCount++;
 			// The regulation basis is delay-exempt: the window trough subtracts the
-			// applied reserve, so a delayed tap at steady state reads trough ~= target
+			// applied reserves, so a delayed tap at steady state reads trough ~= target
 			// (the trim never eats a deliberate reserve) while the published mean and
-			// per-source fill stay the truthful raw depth.
-			const double regMs = fillMs - double(tap->delayAppliedMs);
+			// per-source fill stay the truthful raw depth. A late push drawing on a
+			// reserve is what the reserve is for, not drift: it reads as slightly low.
+			const double heldMs = double(std::ptrdiff_t(tap->delayFrames) + tap->reserveFrames) *
+					      1000.0 / kLineRate;
+			double regMs = fillMs - heldMs;
+			if (tap->winMinMs < 0.0 || regMs < tap->winRawMs)
+				tap->winRawMs = regMs;
+			if (heldMs > 0.0)
+				regMs = std::max(regMs, kTroughTargetMs - 5.0);
 			if (tap->winMinMs < 0.0 || regMs < tap->winMinMs)
 				tap->winMinMs = regMs; // the servo regulates this window trough
 
+			uint64_t joint = tap->jointPos.load(std::memory_order_acquire);
+
+			// Late-push reserve: bring what is held to what is wanted, one splice at a
+			// time. Growing plays the last few milliseconds twice and takes that much
+			// less from the ring; shrinking leaves a few milliseconds out.
+			const size_t unplayed = tap->hold.size() / 2; // a bridge may have left more than the fade
+			size_t want =
+				kChunkFrames - std::min(unplayed - std::min(unplayed, kFadeFrames), kChunkFrames);
+			if (tap->bridge.wanted(fill, want) && joint == Tap::kNoJoint && !tap->consFadeIn &&
+			    unplayed >= kFadeFrames && stillPlaying(*tap)) {
+				// The next push is late and nothing is left: play the last stretch again
+				// rather than fall silent. What it adds is reserve from here on.
+				const float *ref =
+					tap->past.data() + tap->past.size() - kSpliceFadeFrames * 2;
+				const size_t len = bestSplice(ref, ref, -1, kBridgeMaxFrames,
+							      std::max(want - fill, kSpliceMinFrames))
+							   .frames;
+				if (!tap->bridge.frames)
+					bridges_.fetch_add(1, std::memory_order_relaxed);
+				tap->bridge.frames += len;
+				tap->playAgain(len);
+				tap->reserve.bridged(double(tap->bridge.frames) * 1000.0 / kLineRate, nowSec());
+				tap->pendingShedFrames = 0;
+				want -= std::min(want, len);
+			}
+			if (tap->spliceWait > 0) {
+				tap->spliceWait--;
+			} else if (joint == Tap::kNoJoint && !tap->consFadeIn && !tap->pendingShedFrames &&
+				   fill >= kChunkFrames && tap->hold.size() == kFadeFrames * 2) {
+				const std::ptrdiff_t owed = tap->reserveTargetFrames() - tap->reserveFrames;
+				float *tail = tap->hold.data();
+				const float *pastEnd = tap->past.data() + tap->past.size();
+				const float *ref = pastEnd - kSpliceFadeFrames * 2;
+				if (owed >= kSpliceOwedFrames) {
+					const size_t most =
+						std::min(size_t(owed) + kSpliceGrowOverFrames, kSpliceMaxFrames);
+					const SpliceFit fit = bestSplice(ref, ref, -1, most);
+					if (tap->spliceFits(fit, kSpliceGrowPatience)) {
+						tap->playAgain(fit.frames);
+						want -= fit.frames;
+					}
+				} else if (-owed >= kSpliceOwedFrames) {
+					const size_t most =
+						std::min(size_t(-owed) + kSpliceShrinkOverFrames, kSpliceMaxFrames);
+					if (fill >= kChunkFrames + most) {
+						std::vector<float> line(ref, pastEnd);
+						line.resize((kSpliceFadeFrames + kChunkFrames + most) * 2);
+						tap->ring.peekFrames(line.data() + kSpliceFadeFrames * 2,
+								     kChunkFrames + most);
+						const SpliceFit fit = bestSplice(ref, line.data(), 1, most);
+						if (tap->spliceFits(fit, kSpliceShrinkPatience)) {
+							spliceInto(tail, line.data() + fit.frames * 2);
+							tap->ring.discardFrames(fit.frames);
+							tap->reserveFrames -= std::ptrdiff_t(fit.frames);
+							tap->spliceWait = kSpliceShrinkEveryChunks;
+						}
+					}
+				}
+			}
+
 			const uint64_t headBefore = tap->ring.headPos();
-			const size_t got = tap->ring.readFrames(pull.data(), kChunkFrames);
+			const size_t got = tap->ring.readFrames(pull.data(), want);
 
 			// Joint fade-out: taper the up-to-5 ms of OLD audio leading into a
 			// producer-marked discontinuity (the producer fades the new side in).
-			uint64_t joint = tap->jointPos.load(std::memory_order_acquire);
 			if (joint != Tap::kNoJoint) {
 				// With less than the fade's length left in the ring, its first part
 				// is what the holdback still keeps unemitted: that is tapered too,
@@ -958,7 +1121,7 @@ void AudioMixEngine::renderThread()
 				}
 			}
 
-			const bool dry = got < kChunkFrames;
+			const bool dry = got < want;
 			if (tap->consFadeIn && got) {
 				const size_t n = std::min(got, tap->consFadeIn);
 				for (size_t i = 0; i < n; ++i) {
@@ -973,6 +1136,7 @@ void AudioMixEngine::renderThread()
 			// newest kFadeFrames as the fade reserve, emit the rest slot-aligned.
 			auto &hold = tap->hold;
 			hold.insert(hold.end(), pull.begin(), pull.begin() + got * 2);
+			tap->remember(pull.data(), got);
 			if (dry) {
 				// Producer stalled (transport or starvation): taper the final
 				// ~5 ms of everything still unemitted -- the reserve guarantees
@@ -1129,6 +1293,18 @@ void AudioMixEngine::renderThread()
 			std::lock_guard<std::mutex> lock(mutex_);
 			for (const auto &tap : taps_) {
 				if (tap->winMinMs >= 0.0) {
+					// Fill that stands a little off the target on THIS ring (its source's
+					// clock is not the others', or a late push was caught up after a gap)
+					// is entered in the reserve's account, and the splices settle it
+					// unheard. The servo, one for all rings, cannot; the shed below, which
+					// is heard as a tick, is left the big steps.
+					const double off = tap->standing.window(
+						tap->winRawMs, double(tap->reserveTargetFrames() * 1000) / kLineRate -
+								       double(tap->reserveFrames) * 1000.0 / kLineRate);
+					if (off != 0.0 && tap->primed && !tap->pendingShedFrames) {
+						tap->reserveFrames += std::ptrdiff_t(off * double(kLineRate) / 1000.0);
+						tap->winMinMs = kTroughTargetMs;
+					}
 					troughSum += tap->winMinMs;
 					troughCount++;
 					tap->lastWinTroughMs = tap->winMinMs;
@@ -1143,6 +1319,7 @@ void AudioMixEngine::renderThread()
 			// here (one step per servo window); a push racing the exchange lands in
 			// the next window's attack, and burstNowFrames() covers it meanwhile.
 			trimSnap = taps_;
+			std::ptrdiff_t reserveMax = 0;
 			trimViews.reserve(trimSnap.size());
 			for (const auto &tap : trimSnap) {
 				tap->burstEnvFrames = burstEnvelopeStep(
@@ -1151,11 +1328,14 @@ void AudioMixEngine::renderThread()
 				TrimTapView v;
 				v.eligible = !tap->detached.load() && tap->primed;
 				v.lastWinTroughMs = tap->lastWinTroughMs;
+				tap->reserve.release(now, kServoPeriodSec);
+				reserveMax = std::max(reserveMax, tap->reserveFrames);
 				v.fillFrames = tap->ring.fillFrames();
 				v.winMaxFillFrames = tap->lastWinMaxFill;
 				v.burstEnvFrames = tap->burstEnvFrames;
 				trimViews.push_back(v);
 			}
+			reserveMs_.store(double(reserveMax) * 1000.0 / kLineRate);
 		}
 		if (fillCount) {
 			meanFillMs_.store(fillSum / double(fillCount));
@@ -1261,10 +1441,12 @@ void AudioMixEngine::renderThread()
 		}
 		if (!tapCount)
 			return;
-		std::printf("[audio] taps=%zu fill=%.1fms trough=%.1fms devfill=%.1f/%.1fms ppm=%+.0f "
-			    "drops=%llu underruns=%llu gaps=%llu resyncs=%llu starves=%llu device=%s\n",
-			    tapCount, meanFillMs_.load(), fillMinMs_.load(), devFillAvgMs_.load(),
-			    devFillMaxMs_.load(), servoPpm_.load(), (unsigned long long)dropSum,
+		std::printf("[audio] taps=%zu fill=%.1fms trough=%.1fms reserve=%.1fms devfill=%.1f/%.1fms ppm=%+.0f "
+			    "bridges=%llu drops=%llu underruns=%llu gaps=%llu resyncs=%llu starves=%llu device=%s\n",
+			    tapCount, meanFillMs_.load(), fillMinMs_.load(),
+			    reserveMs_.load(), devFillAvgMs_.load(),
+			    devFillMaxMs_.load(), servoPpm_.load(),
+			    (unsigned long long)bridges_.load(), (unsigned long long)dropSum,
 			    (unsigned long long)underruns_.load(), (unsigned long long)transportGaps_.load(),
 			    (unsigned long long)resyncs_.load(), (unsigned long long)deviceStarves_.load(),
 			    deviceUp_.load() ? "up" : "down");

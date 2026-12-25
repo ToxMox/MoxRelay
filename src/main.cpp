@@ -991,28 +991,26 @@ struct GateFClient {
 // Additive print (not a gate): scan every contract type's property + default-settings keys for
 // engine-branded names. The published keys are part of the contract; anything suspicious here
 // gets renamed through the TypeVocabulary overlay BEFORE clients pin the bytes.
+// No source is made: a live one opens its device (an audio source records from the default
+// microphone at once). Sources are read by TYPE; the audio types only list endpoint names for it.
+// The camera's properties bind every camera and microphone of the PC even by type, so a camera is
+// read by its default settings alone.
 void run_settings_key_audit()
 {
 	using moxrelay::TypeVocabulary;
 	size_t scanned = 0;
 	size_t flagged = 0;
-	const auto audit = [&](const char *typeName, const char *engineId) {
+	// Takes over `props` (may be null).
+	const auto audit = [&](const char *typeName, const char *engineId, obs_properties_t *props) {
 		std::printf("KEY AUDIT scan type=%s\n", typeName);
 		std::fflush(stdout);
 		std::set<std::string> keys;
-		// Property enumeration goes through a throwaway PRIVATE instance: some property
-		// callbacks dereference their instance data unconditionally (the expander family,
-		// expander-filter.c expander_properties), so the TYPE-LEVEL query crashes for them.
-		// This mirrors the product paths, which are always instance-based.
-		if (obs_source_t *probe = obs_source_create_private(engineId, "_keyaudit", nullptr)) {
-			if (obs_properties_t *props = obs_source_properties(probe)) {
-				for (obs_property_t *p = obs_properties_first(props); p; obs_property_next(&p)) {
-					if (const char *n = obs_property_name(p))
-						keys.insert(n);
-				}
-				obs_properties_destroy(props);
+		if (props) {
+			for (obs_property_t *p = obs_properties_first(props); p; obs_property_next(&p)) {
+				if (const char *n = obs_property_name(p))
+					keys.insert(n);
 			}
-			obs_source_release(probe);
+			obs_properties_destroy(props);
 		}
 		if (obs_data_t *defaults = obs_get_source_defaults(engineId)) {
 			for (obs_data_item_t *item = obs_data_first(defaults); item;
@@ -1033,10 +1031,18 @@ void run_settings_key_audit()
 			}
 		}
 	};
-	for (const auto &e : TypeVocabulary::sourceTypes())
-		audit(e.wireName, e.engineId);
-	for (const auto &e : TypeVocabulary::filterTypes())
-		audit(e.wireName, e.engineId);
+	for (const auto &e : TypeVocabulary::sourceTypes()) {
+		const bool camera = std::strcmp(e.wireName, "camera") == 0;
+		audit(e.wireName, e.engineId, camera ? nullptr : obs_get_source_properties(e.engineId));
+	}
+	// Filters open no device, and go through a throwaway PRIVATE instance: some property callbacks
+	// dereference their instance data unconditionally (the expander family, expander-filter.c
+	// expander_properties), so the TYPE-LEVEL query crashes for them.
+	for (const auto &e : TypeVocabulary::filterTypes()) {
+		obs_source_t *probe = obs_source_create_private(e.engineId, "_keyaudit", nullptr);
+		audit(e.wireName, e.engineId, probe ? obs_source_properties(probe) : nullptr);
+		obs_source_release(probe);
+	}
 	std::printf("KEY AUDIT: %zu keys scanned, %zu flagged\n", scanned, flagged);
 	std::fflush(stdout);
 }
@@ -2208,7 +2214,7 @@ static bool run_gate_g()
 				} else {
 					consecHigh = 0;
 				}
-				if (st.fillMs > 120.0)
+				if (st.fillMs - st.reserveMs > 120.0) // a busy PC may hold a reserve
 					meanOk = false;
 			}
 		}
@@ -2432,7 +2438,7 @@ static bool run_gate_g()
 		const double knobOffRms = lastRms(0.4);
 		const auto knobOffStats = audio.stats();
 		const bool knobOffOk = knobOffDelta <= thr && knobOffRms > 0.2 &&
-				       knobOffStats.fillMs < 120.0 &&
+				       knobOffStats.fillMs - knobOffStats.reserveMs < 120.0 &&
 				       knobOffStats.transportGaps == knobStats.transportGaps &&
 				       knobOffStats.underruns == preKnob.underruns;
 		std::printf("  gate-g: sync-offset 0 %s (maxDelta=%.4f rms=%.3f fill=%.1fms)\n",
@@ -2629,11 +2635,11 @@ static bool run_gate_i()
 // ---------------------------------------------------------------------------------------------
 // GATE J (item 05): the profile SAVE/LOAD round-trip, in-process end to end. Builds sources +
 // filters + per-source audio (incl. a non-zero sync offset) through the REAL ControlVerbs gui*
-// seams, SaveProfile()s a snapshot to the real store, LoadProfile()s it back (the destructive swap +
+// seams, SaveProfile()s a snapshot to the run's temporary folder, LoadProfile()s it back (the destructive swap +
 // rebuild + filter replay), re-snapshots, and asserts the rebuilt sources[] equals the original --
 // including filter chain ORDER, filter settings (minus stripped libobs defaults), and the audio
 // quad. The syncOffset round-trip is asserted EXPLICITLY (ms-in == ms-out) to catch the ns/ms unit
-// trap. Two uniquely-named test profiles are written + cleaned up; this is the round-trip
+// trap. Two test profiles are written there, never beside the saved ones; this is the round-trip
 // DONE-CRITERION. (No re-tier is exercised here: the load runs at the running tier, so the
 // obs_reset_video branch is skipped -- the live re-tier is smoke-tested in the GUI, per the spec.)
 // ---------------------------------------------------------------------------------------------
@@ -2702,7 +2708,7 @@ static bool run_gate_j()
 		verbs.guiSetSourceAudio(id1, json{{"gain", 0.5}, {"muted", true}, {"syncOffsetMs", 42}});
 		verbs.guiSetSourceAudio(id2, json{{"balance", 0.25}});
 
-		// Snapshot #1: SaveProfile writes the real store. The original snapshot to compare against is
+		// Snapshot #1: SaveProfile writes the file. The original snapshot to compare against is
 		// re-read from disk (the actual persisted bytes).
 		const json saveA = verbs.guiSaveProfile(nameA);
 		if (!requireResult(saveA)) {
@@ -2785,12 +2791,6 @@ static bool run_gate_j()
 
 		pass = true;
 	} while (false);
-
-	// Cleanup: drop the two test profiles + the last-profile pointer if it points at one of them.
-	ProfileStore::remove(nameA);
-	ProfileStore::remove(nameB);
-	if (ProfileStore::lastProfile() == nameA || ProfileStore::lastProfile() == nameB)
-		ProfileStore::setLastProfile(std::string());
 
 	engine.stop();
 	audio.stop();
@@ -2944,6 +2944,12 @@ static bool run_gate_k()
 			verbs.adoptBootSources({}, /*attachedInOrder=*/false);
 			verbs.setEventSink(sink);
 
+			// The made-up devices, set before any camera is made so that no real one is ever asked
+			// (the same in the blocks below). They contain ONLY present_dev.
+			verbs.setDeviceSnapshotProvider([] {
+				return ControlVerbs::DeviceSnapshot{{"present_dev", "Present Cam"}};
+			});
+
 			// Three camera sources. dshow_input (wire "camera") is registered when win-dshow loads.
 			const json ca = verbs.guiCreateSource("camera", "HealMe");      // device present -> heal
 			const json cb = verbs.guiCreateSource("camera", "WrongDevice"); // device absent  -> skip
@@ -2964,11 +2970,8 @@ static bool run_gate_k()
 			verbs.dispatch(json(0), "SetSourceIdleMode",
 				       json{{"sourceId", idC}, {"releaseWhenIdle", false}, {"disabled", true}});
 
-			// Baseline snapshot contains ONLY present_dev: heal pass runs (baseline heals too) but emits
-			// NO devicesChanged. Camera A heals; B (absent device) and C (disabled) do not.
-			verbs.setDeviceSnapshotProvider([] {
-				return ControlVerbs::DeviceSnapshot{{"present_dev", "Present Cam"}};
-			});
+			// Baseline: the heal pass runs (baseline heals too) but emits NO devicesChanged. Camera A
+			// heals; B (absent device) and C (disabled) do not.
 			clearEvents();
 			verbs.refreshDeviceSnapshotAndHeal();
 
@@ -2996,6 +2999,8 @@ static bool run_gate_k()
 			verbs.adoptBootSources({}, /*attachedInOrder=*/false);
 			verbs.setEventSink(sink);
 
+			verbs.setDeviceSnapshotProvider(
+				[] { return ControlVerbs::DeviceSnapshot{{"dev_b", "Cam B"}}; });
 			const json cd = verbs.guiCreateSource("camera", "ArrivesLater");
 			if (!cd.contains("result")) {
 				std::printf("  gate-k: arrival-source create failed (dshow_input unavailable?)\n");
@@ -3005,8 +3010,6 @@ static bool run_gate_k()
 			verbs.guiSetSourceProperties(idD, json{{"video_device_id", "dev_c"}});
 
 			// Baseline snapshot {dev_b}: dev_c absent -> the heal must SKIP the source (no echo at all).
-			verbs.setDeviceSnapshotProvider(
-				[] { return ControlVerbs::DeviceSnapshot{{"dev_b", "Cam B"}}; });
 			clearEvents();
 			verbs.refreshDeviceSnapshotAndHeal();
 			const bool baselineNoHeal =
@@ -3041,6 +3044,8 @@ static bool run_gate_k()
 			verbs.adoptBootSources({}, /*attachedInOrder=*/false);
 			verbs.setEventSink(sink);
 
+			auto coolSnap = [] { return ControlVerbs::DeviceSnapshot{{"cool_dev", "Cool Cam"}}; };
+			verbs.setDeviceSnapshotProvider(coolSnap);
 			const json ce = verbs.guiCreateSource("camera", "Flapper");
 			if (!ce.contains("result")) {
 				std::printf("  gate-k: discipline-source create failed (dshow_input unavailable?)\n");
@@ -3049,11 +3054,8 @@ static bool run_gate_k()
 			const std::string idE = ce["result"].value("sourceId", std::string());
 			verbs.guiSetSourceProperties(idE, json{{"video_device_id", "cool_dev"}});
 
-			auto coolSnap = [] { return ControlVerbs::DeviceSnapshot{{"cool_dev", "Cool Cam"}}; };
-
 			// Three rapid refreshes over the SAME snapshot: pass 1 heals (baseline, frameless); passes
 			// 2-3 fall inside the >= 10 s cooldown window -> suppressed. Exactly one propertyChanged.
-			verbs.setDeviceSnapshotProvider(coolSnap);
 			clearEvents();
 			verbs.refreshDeviceSnapshotAndHeal();
 			verbs.refreshDeviceSnapshotAndHeal();
@@ -3095,6 +3097,8 @@ static bool run_gate_k()
 			verbs.adoptBootSources({}, /*attachedInOrder=*/false);
 			verbs.setEventSink(sink);
 
+			verbs.setDeviceSnapshotProvider(
+				[] { return ControlVerbs::DeviceSnapshot{{"shared_dev", "Shared Cam"}}; });
 			const json cf = verbs.guiCreateSource("camera", "SiblingOne");
 			const json cg = verbs.guiCreateSource("camera", "SiblingTwo");
 			if (!cf.contains("result") || !cg.contains("result")) {
@@ -3106,8 +3110,6 @@ static bool run_gate_k()
 			verbs.guiSetSourceProperties(cg["result"].value("sourceId", std::string()),
 						     json{{"video_device_id", "shared_dev"}});
 
-			verbs.setDeviceSnapshotProvider(
-				[] { return ControlVerbs::DeviceSnapshot{{"shared_dev", "Shared Cam"}}; });
 			clearEvents();
 			verbs.refreshDeviceSnapshotAndHeal();
 			const int sibPc = countEvent("propertyChanged");
@@ -3291,6 +3293,16 @@ static int run_selftest(int argc, char **argv, const moxrelay::CliOptions &optio
 	// is a bare empty object, so a working pre-startup serialize yields "{}".
 	const std::string preStartupJson = moxrelay::HelperConfig::serializeEmpty(/*pretty=*/false);
 	const bool preStartupSerializeOk = preStartupJson.find('{') != std::string::npos;
+
+	// Hermetic: profiles and state.json go to a folder of this run's own, removed with it.
+	const QTemporaryDir profileFolder;
+	if (!profileFolder.isValid()) {
+		std::printf("SELFTEST: FAIL (no temporary folder: %s)\n",
+			    profileFolder.errorString().toStdString().c_str());
+		std::fflush(stdout);
+		return 2;
+	}
+	moxrelay::ProfileStore::useFolder(profileFolder.path().toStdString());
 
 	// Hermetic gate: keep the per-module config/cache out of the real %LOCALAPPDATA%/MoxRelay.
 	moxrelay::BootstrapOptions boot;

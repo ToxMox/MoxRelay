@@ -27,6 +27,11 @@
 //     ~250 ms cadence, warmup-gated past the post-Start transient) so clock drift between the
 //     source clocks and the render device is corrected, not absorbed. A saturated servo falls
 //     back to ONE fade-wrapped resync drop to target fill (counted; expected never).
+//   - LATE PUSHES (LatenessCushion.hpp): a media source's player thread gets a sound thread's
+//     priority, since Windows wakes an ordinary one tens of milliseconds late on a busy PC. What
+//     still comes late (a player also waits on its decoder's threads) is bridged by playing the
+//     last stretch again, and grows a per-source reserve on top of the cushion, by soft splices,
+//     and the reserve leaves the same way once pushes are on time again.
 //   - NEVER-BACK-PRESSURE: producers drop-on-full (counted); the render thread's device waits
 //     are bounded (fail-open) and HRESULT failures trigger reactive reconnect at a bounded
 //     cadence; nothing here ever blocks a source push thread or a verb thread.
@@ -88,6 +93,8 @@ struct AudioEngineStats {
 	bool deviceUp = false;   // render client currently open and started
 	double fillMs = 0.0;     // mean fill of primed attached rings
 	double fillMinMs = 0.0;  // windowed fill trough -- the value the servo regulates
+	double reserveMs = 0.0;  // the largest late-push reserve held now (0 on a quiet PC)
+	uint64_t bridges = 0;    // late spells bridged by playing the last stretch again (cumulative)
 	// Monotonic count of completed servo windows (one per fillMinMs publication). A sampler
 	// that keys on this consumes each window exactly once; a free-running poll of fillMinMs
 	// alone can double-read or skip windows as the two clocks drift through each other.
@@ -185,6 +192,7 @@ public:
 
 private:
 	struct Tap;
+	bool stillPlaying(const Tap &tap);
 
 	static void audioCaptureThunk(void *param, obs_source_t *source, const struct audio_data *audio,
 				      bool muted);
@@ -217,6 +225,8 @@ private:
 	std::atomic<double> servoPpm_{0.0};
 	std::atomic<double> meanFillMs_{0.0};
 	std::atomic<double> fillMinMs_{0.0};
+	std::atomic<double> reserveMs_{0.0};
+	std::atomic<uint64_t> bridges_{0};
 	std::atomic<uint64_t> servoWindows_{0}; // incremented after each fillMinMs_ publication
 	std::atomic<double> devFillAvgMs_{0.0};
 	std::atomic<double> devFillMaxMs_{0.0};

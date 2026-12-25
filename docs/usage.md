@@ -144,6 +144,13 @@ The toolbar carries this instance's master audio: an **output device** selector 
 the mixed audio is played) and a **master meter** (the red edge lights on a clipped
 peak).
 
+Sound stays whole while other programs load the PC. When a source's sound arrives late,
+its last moment is repeated for up to 80 ms to cover the wait, and from then on that source
+plays up to 100 ms later, so the next late arrival is not heard. The extra delay goes away
+by itself, starting two minutes after the sound arrives on time again. Each source is
+looked after on its own, however many play at once. Sound that stays away for
+longer than the repeat covers fades out.
+
 ## Broadcasting to Spout
 
 Publishing is **instance-wide**. Click **Start Broadcast** on the toolbar (or press

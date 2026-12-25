@@ -230,6 +230,7 @@ add_executable(moxrelay
 	src/audio/AudioMixEngine.cpp
 	src/audio/AudioMixEngine.hpp
 	src/audio/AudioRing.hpp
+	src/audio/LatenessCushion.hpp
 	src/audio/ServoTrimLogic.hpp
 	src/audio/ServoTrimSim.cpp
 	src/audio/ServoTrimSim.hpp

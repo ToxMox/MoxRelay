@@ -78,6 +78,12 @@ public:
 	// Consumer side. Reads up to `maxFrames` interleaved stereo frames; returns the count read.
 	size_t readFrames(float *interleaved, size_t maxFrames)
 	{
+		return discardFrames(peekFrames(interleaved, maxFrames));
+	}
+
+	// Consumer side. The same frames without taking them; returns the count copied.
+	size_t peekFrames(float *interleaved, size_t maxFrames) const
+	{
 		const uint64_t tail = tail_.load(std::memory_order_acquire);
 		const uint64_t head = head_.load(std::memory_order_relaxed);
 		size_t avail = size_t(tail - head);
@@ -88,7 +94,6 @@ public:
 			interleaved[i * 2] = buf_[slot];
 			interleaved[i * 2 + 1] = buf_[slot + 1];
 		}
-		head_.store(head + avail, std::memory_order_release);
 		return avail;
 	}
 

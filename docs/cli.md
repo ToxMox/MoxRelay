@@ -64,7 +64,9 @@ rejected once an `--owner-id` makes the instance managed.
 
 `--selftest` runs the headless self-test gates and exits 0/1/2. Every line is also
 written to `%LOCALAPPDATA%/MoxRelay/logs/moxrelay-<pid>.log`, which the first line
-names. This is the dev/QA gate harness. Only the flags below (plus `--rundir` and `-h`/`--help`) are valid
+names. It opens no microphone, camera or other capture device, plays only silence on the
+default output, and keeps its test profiles in a temporary folder, away from the saved ones.
+This is the dev/QA gate harness. Only the flags below (plus `--rundir` and `-h`/`--help`) are valid
 alongside `--selftest`.
 
 | Flag | Value | Default | Description | Notes |

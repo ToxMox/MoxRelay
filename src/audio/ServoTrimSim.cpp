@@ -24,10 +24,12 @@
 #include "ServoTrimSim.hpp"
 
 #include "AudioRing.hpp"
+#include "LatenessCushion.hpp"
 #include "ServoTrimLogic.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -678,6 +680,77 @@ void directDriveChecks(ServoTrimSimReport &rep)
 			fail("unit.saturation-resync", "resync fired before the dwell");
 		if (resynced && st.ema != 0.0)
 			fail("unit.saturation-resync", "EMA not reset by the resync");
+	}
+	// 10. The late-push reserve: nothing for ordinary jitter or for a schedule that moved for
+	// good, enough for a push that came late and was caught up, and nothing again later on.
+	{
+		rep.scenarios++;
+		const double blockMs = 1024.0 * 1000.0 / kLineRate;
+		PushLateness lateness;
+		LateReserve reserve;
+		double moved = 0.0;
+		int n = 0;
+		auto run = [&](double seconds, double lateMs) {
+			for (const int end = n + int(seconds * 1000.0 / blockMs); n < end; ++n) {
+				const double due = n * blockMs + moved + (n % 3) * 0.7;
+				const double at = lateMs > 0.0 ? due + lateMs : due;
+				lateMs = std::max(0.0, lateMs - blockMs); // then it catches up
+				reserve.late(lateness.push(at, blockMs), at / 1000.0);
+				reserve.release(at / 1000.0, blockMs / 1000.0);
+			}
+		};
+		run(5.0, 0.0);
+		moved = 60.0;
+		run(5.0, 0.0);
+		if (reserve.targetMs != 0.0)
+			fail("unit.late-reserve", "a reserve with nothing late");
+		run(1.0, 40.0);
+		if (reserve.targetMs < 40.0 || reserve.targetMs > kLateReserveMaxMs)
+			fail("unit.late-reserve", "a 40 ms late push is not covered");
+		run(kLateHoldSec + kLateReserveMaxMs / kLateReleaseMsPerSec, 0.0);
+		if (reserve.targetMs != 0.0)
+			fail("unit.late-reserve", "the reserve outlives the late pushes");
+	}
+	// 11. A splice on a tone, played twice or left out, steps no more than the tone itself.
+	{
+		rep.scenarios++;
+		std::vector<float> tone(size_t(4 * kChunkFrames) * 2);
+		for (size_t i = 0; i < tone.size(); ++i)
+			tone[i] = 0.5f * std::sin(6.2831853f * 440.0f * float(i / 2) / float(kLineRate));
+		const float *end = tone.data() + size_t(2 * kChunkFrames) * 2;
+		const float *ref = end - kSpliceFadeFrames * 2;
+		for (const std::ptrdiff_t way : {-1, 1}) {
+			// The least room the mixer ever gives a splice.
+			const size_t len =
+				bestSplice(ref, ref, way, size_t(kSpliceOwedFrames) + kSpliceShrinkOverFrames)
+					.frames;
+			std::vector<float> out(ref, end);
+			spliceInto(out.data(), ref + std::ptrdiff_t(len) * way * 2);
+			const float *next = end + std::ptrdiff_t(len) * way * 2;
+			out.insert(out.end(), next, next + 64);
+			float step = 0.0f;
+			for (size_t i = 2; i < out.size(); ++i)
+				step = std::max(step, std::fabs(out[i] - out[i - 2]));
+			if (step > 0.5f * 6.2831853f * 440.0f / float(kLineRate) * 1.2f)
+				fail("unit.splice", "a splice steps the waveform");
+		}
+	}
+	// 12. A source that never comes back is not played again for ever.
+	{
+		rep.scenarios++;
+		BridgeSpell bridge;
+		size_t unplayed = 0, bridged = 0;
+		for (int chunk = 0; chunk < 100; ++chunk) {
+			const size_t need = kChunkFrames - std::min(unplayed, kChunkFrames);
+			if (bridge.wanted(0, need)) {
+				bridge.frames += kBridgeMaxFrames;
+				bridged += kBridgeMaxFrames;
+				unplayed += kBridgeMaxFrames;
+			}
+			unplayed -= std::min(unplayed, kChunkFrames);
+		}
+		if (bridged != kBridgeSpellFrames)
+			fail("unit.bridge", "a stopped source is bridged past its limit");
 	}
 }
 
